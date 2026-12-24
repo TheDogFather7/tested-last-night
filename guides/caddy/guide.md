@@ -1,6 +1,6 @@
 # Caddy web server with a firewall
 
-This guide puts a web page online from your own server. Caddy serves the page, and a firewall blocks everything except web traffic and your own login.
+This guide puts a web page online from your own server. Caddy serves the page, and a firewall blocks incoming connections other than web traffic and SSH.
 
 ## Before you start
 
@@ -35,7 +35,7 @@ If it asks `Continue? [Y/n]`, answer `y`.
 
 ### Add Caddy's package source
 
-Debian and Ubuntu have a Caddy package too, but it's years old. Caddy's own source has the current version, and `apt` will keep it up to date.
+Debian and Ubuntu have a Caddy package too, but it's years old. Caddy's own source has the current version. To update it later, run `sudo apt update`, then `sudo apt upgrade`.
 
 Download the key that Caddy's packages are signed with:
 
@@ -114,7 +114,7 @@ Load the new settings:
 sudo systemctl reload caddy
 ```
 
-Now ask Caddy for the page:
+See if the page loads:
 
 ```bash
 curl -fsS http://localhost/
@@ -154,7 +154,7 @@ See what's allowed:
 sudo ufw status
 ```
 
-It shows SSH and port 80, once for IPv4 and once for IPv6. Everything else coming in is blocked.
+It shows SSH and port 80, once for IPv4 and once for IPv6. Other incoming connections are blocked.
 
 ```text
 Status: active
@@ -173,13 +173,13 @@ On your own computer, open a browser and type `http://` followed by your server'
 
 The page and the firewall both come back by themselves after a restart.
 
-To change the site, edit the files in `/var/www/site`. Caddy shows the new version straight away.
+To change the site, edit the files in `/var/www/site`, using `sudo`. Caddy shows the new version straight away.
 
 ## Use your own domain (not tested)
 
 With a domain, Caddy sets up HTTPS by itself. The nightly test can't cover this part, because its machines don't have a domain.
 
-First, point your domain at the server's address, in the DNS settings where you bought the domain. Then allow HTTPS through the firewall. Port 80 stays open, because Caddy uses it to send visitors to HTTPS.
+First, point your domain at the server's address, in the DNS settings where you bought the domain. Then allow HTTPS through the firewall, and through your hosting provider's too if it has one. Port 80 stays open, because Caddy uses it to send visitors to HTTPS.
 
 ```bash
 sudo ufw allow 443

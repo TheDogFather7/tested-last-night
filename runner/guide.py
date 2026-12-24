@@ -10,6 +10,7 @@ This reads them for the runner. Run it by itself to check their format:
 """
 
 import re
+import shlex
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -60,11 +61,11 @@ class Check:
 # --- The guide --------------------------------------------------------------
 
 
-def command_count(text):
-    """Count the commands in a block, and say which heredoc never ends, if one doesn't."""
-    count, continues, endings = 0, False, []
+def command_problem(text):
+    """What's wrong with the command in a block, or None."""
+    count, continues, endings, shell = 0, False, [], []
     for line in text.splitlines():
-        if endings:
+        if endings:  # Inside a file written with <<'EOF'
             if line == endings[0]:
                 endings.pop(0)
             continue
@@ -72,16 +73,35 @@ def command_count(text):
             continue
         if not continues:
             count += 1
-        endings = [m[2] for m in re.finditer(r"(?<!<)<<-?\s*(['\"]?)(\w+)\1", line)]
+        shell.append(line)
+        endings = [m[2] for m in re.finditer(r"(?<!<)<<-?\s*(['\"]?)\\?([\w-]+)\1", line)]
         # A space after the backslash breaks the command, so it doesn't count as one
         continues = line.endswith("\\") or line.rstrip().endswith(("|", "&&"))
-    return count, endings[0] if endings else None
+    if count == 0:
+        return "this block has no command in it"
+    if endings:
+        return f"the text that should end with {endings[0]} never does"
+    if count > 1:
+        return "put each command in a block of its own, so a failure names the right one"
+    if continues:
+        return "this command stops partway through"
+    if "\t" in text:
+        return "use spaces, not tabs. Pasted into a terminal, a tab can trigger autocomplete"
+    words = shlex.shlex("\n".join(shell), posix=True, punctuation_chars=True)
+    words.commenters = ""
+    try:
+        if {";", "||", "&"} & set(words):
+            return "; || and & can hide a failure. Use a block for each command, or join them with &&"
+    except ValueError:
+        return "a quote in this command never closes"
+    return None
 
 
 def read_guide(text):
     """Read a guide. Returns its title, its steps and a list of problems."""
     title, steps, problems = None, [], []
     section = ""  # The "##" heading we're under
+    before = ""  # The line above this one
     step = command = fence = None
     steps_seen = 0
 
@@ -89,21 +109,15 @@ def read_guide(text):
         problems.append(f"guide.md line {line or number}: {message}")
 
     for number, line in enumerate(text.splitlines(), 1):
+        above, before = before, line
         # Inside a code block
         if fence:
             if re.fullmatch(rf" {{0,3}}{fence['mark'][0]}{{{len(fence['mark'])},}}\s*", line):
                 if fence["runs"]:
                     body = "\n".join(fence["body"])
-                    count, unfinished = command_count(body)
-                    if unfinished:
-                        problem(f"the text that should end with {unfinished} never does", fence["line"])
-                    elif count == 0:
-                        problem("this block has no command in it", fence["line"])
-                    elif count > 1:
-                        problem("put each command in a block of its own, so a failure names the right one", fence["line"])
-                    if "\t" in body:
-                        problem("use spaces, not tabs. Pasted into a terminal, a tab can trigger autocomplete", fence["line"])
-                    if count:
+                    if message := command_problem(body):
+                        problem(message, fence["line"])
+                    if message != "this block has no command in it":
                         command = Command(body, fence["line"])
                         step.commands.append(command)
                 fence = None
@@ -162,11 +176,14 @@ def read_guide(text):
         if re.search(r"<[A-Za-z/!?]", re.sub(r"`[^`]*`", "", line)):
             problem("no HTML or hidden comments, because readers and the runner have to see the same thing")
 
+        if re.match(r"\s{0,3}\[[^\]]+\]:", line):
+            problem("no link lists or footnotes, because parts of them don't show on the page. Put links in the text")
+
+        indented = line.strip() and re.match(r"( {4}|\t)", line)
+        if indented and (section == "Steps" or not above.strip() and not section.endswith(NOT_TESTED)):
+            problem("text indented this far can turn into a code block that never runs")
         if section != "Steps":
             continue
-
-        if re.match(r"( {4}|\t)", line) and line.strip():
-            problem("text indented this far can turn into a code block that never runs")
 
         words = line.strip()
         if m := re.fullmatch(r"\*\*([^*]+)\*\*", words):
@@ -178,7 +195,9 @@ def read_guide(text):
                 problem("this line goes once, at the top of a step")
             else:
                 step.systems = tuple(systems)
-        elif re.search(r"\b(asks|(will|may|might|can) ask)\b", words):
+        elif re.search(r"\bonly\b", words, re.I) and any(name in words for name in TITLES.values()):
+            problem(f"put this on a line of its own, exactly as **{TITLES['debian-13']} only.**")
+        elif re.search(r"\b(ask|answer|prompt)(s|ed|ing)?\b", words, re.I):
             m = re.fullmatch(r"(When|If) it asks `([^`]+)`, (?:answer `([^`]+)`|press Enter)\.", words)
             if not m:
                 problem("write a prompt on a line of its own, as: When it asks `question`, answer `y`.")
@@ -265,8 +284,12 @@ def check_problems(entry):
     if found:
         return found
     if "visit" in entry:
-        url = urlsplit(entry["visit"])
-        if url.scheme not in ("http", "https") or url.hostname != "server":
+        try:
+            url = urlsplit(entry["visit"])
+            good = url.scheme in ("http", "https") and url.hostname == "server" and url.port != 0
+        except ValueError:
+            good = False
+        if not good:
             found.append("visit has to be an address like http://server/")
         if "shows" not in entry:
             found.append("visit needs shows, or a wrong page would pass")
@@ -302,7 +325,7 @@ def load(folder):
     texts, problems = {}, []
     for name in ("guide.md", "checks.toml"):
         try:
-            texts[name] = (Path(folder) / name).read_text(encoding="utf-8")
+            texts[name] = (Path(folder) / name).read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError) as e:
             problems.append(f"{name}: can't be read ({type(e).__name__})")
     if problems:

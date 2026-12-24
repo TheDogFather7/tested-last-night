@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "runner"))
 
-from guide import TITLES, Prompt, command_count, compare, load, main, read_checks, read_guide
+from guide import TITLES, Prompt, command_problem, compare, load, main, read_checks, read_guide
 from machine import SYSTEMS
 
 GUIDE = """# Say hello
@@ -138,12 +138,15 @@ class Guide(unittest.TestCase):
         self.change(" (not tested)", "", "nothing here gets tested")
         self.change("It prints this:", "    hello again", "never runs")
         self.change("It prints this:", "\thello again", "never runs")
+        self.change("- A server", "Run this:\n\n    hello", "never runs")
+        self.assertEqual(read_guide(GUIDE.replace("- A server", "- A server\n    with a name"))[2], [])
         self.change("It prints this:", "> ```bash", "can't sit inside")
         self.change("## Steps\n", "## Steps\n\n```bash\nhello\n```\n", "before the first step")
         self.finds("never ends", GUIDE.rstrip()[:-3])
 
     def test_nothing_is_hidden_from_readers(self):
         self.change("It prints this:", "<!-- hello -->", "no HTML")
+        self.change("It prints this:", "[//]: # (hello)", "don't show on the page")
         self.change("It prints this:", "<details>", "no HTML")
         self.change("It prints this:", "Go to <your-server>.", "no HTML")
         self.change("Some words about it.", "Words\n---", "no underlined headings")
@@ -152,25 +155,31 @@ class Guide(unittest.TestCase):
         self.change("sudo apt install hello", "sudo apt update\nsudo apt install hello", "a block of its own")
         self.change("  /etc/hello", "\t/etc/hello", "use spaces, not tabs")
         self.change("\nEOF\n", "\n", "should end with EOF never does")
-        for text, count in {
-            "a": 1, "a\nb": 2, "a \\\n  b": 1, "a \\ \n  b": 2, "a &&\nb": 1, "a |\nb": 1, "# x\n\na": 1, "": 0,
-            "a <<E\nb\nc\nE": 1, "a <<E\nb\nE\nc": 2, 'a <<-"E"\nb\nE': 1, "a <<< b": 1,
-            "a <<E1 && b <<E2\n1\nE1\n2\nE2": 1,
+        for text in (
+            "a", "a \\\n  b", "a &&\nb", "a |\nb", "# don't\n\na", "a <<E\nb; c || d\nit's\nE", 'a <<-"E"\nb\nE', "a <<< b",
+            "a <<E1 && b <<E2\n1\nE1\n2\nE2", "a <<\\E\nb\nE", "a <<E-F\nb\nE-F", "a 'b; c' 2>&1", "a && b", "a 'x?y&z'",
+        ):
+            self.assertIsNone(command_problem(text), text)
+        for text, message in {
+            "a\nb": "own", "a \\ \n  b": "own", "a <<E\nb\nE\nc": "own", "": "no command", "a <<'E'\nb\n E": "end with E",
+            "a &&": "partway", "a \\": "partway", "a |": "partway", "a 'b": "quote", "a; b": "hide", "a || true": "hide",
+            "a &": "hide", "a x?y&z": "hide",
         }.items():
-            self.assertEqual(command_count(text), (count, None), text)
-        self.assertEqual(command_count("a <<'E'\nb\n E"), (1, "E"))
+            self.assertIn(message, command_problem(text) or "", text)
 
     def test_prompts(self):
         self.change("When it asks `Loud?`, answer `no`.", "It asks `Loud?`. Say no.", "write a prompt")
         self.change("When it asks `Loud?`, answer `no`.", "- When it asks `Loud?`, answer `no`.", "write a prompt")
-        self.change("When it asks `Loud?`, answer `no`.", "It may ask how loud.", "write a prompt")
-        self.assertEqual(read_guide(GUIDE.replace("It prints this:", "Now ask it for this:"))[2], [])
+        for words in ("It'll ask how loud.", "When asked `Loud?`, type `no`.", "Answer `no` to `Loud?`.", "At the prompt, type `no`."):
+            self.change("When it asks `Loud?`, answer `no`.", words, "write a prompt")
         self.change("### Say it\n", "### Say it\n\nWhen it asks `What?`, press Enter.\n", "below the command")
 
     def test_one_system_steps(self):
         self.change("**Debian 13 only.**", "**Debian 12 only.**", "a line in bold")
         self.change("**Debian 13 only.**", "**On your own computer.**", "a line in bold")
         self.change("**Debian 13 only.**", "**Debian 13 only.**\n\n**Ubuntu 26.04 only.**", "goes once, at the top")
+        for words in ("**Debian 13 only**.", "*Debian 13 only.*", "Debian 13 only.", "**Debian 13 only.** Run this:", "Only on Debian 13."):
+            self.change("**Debian 13 only.**", words, "exactly as")
         self.change("It prints this:", "**Debian 13 only.**", "goes once, at the top")
 
     def test_problems_name_the_right_line(self):
@@ -217,6 +226,8 @@ class Checks(unittest.TestCase):
         self.change("after_restart = true", 'after_restart = "yes"', "wrong kind")
         self.change("after_restart = true", "after_reboot = true", "isn't part of the format")
         self.change("http://server/", "http://example.com/", "http://server/")
+        self.change("http://server/", "http://[server/", "http://server/")
+        self.change("http://server/", "http://server:99999/", "http://server/")
         self.change('run = "hello"', 'run = " "', "run is empty")
         self.change('name = "The page says hello"', 'name = "It says hello"', "same name")
         self.change('shows = "hello"\nafter', "after", "a wrong page would pass")
@@ -243,6 +254,9 @@ class Folder(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("Get the tools (1 command, Debian 13 only)", out)
         self.assertIn("check: The page says hello (after a restart)", out)
+
+    def test_a_mark_at_the_start_of_the_file_is_fine(self):
+        self.assertEqual(self.check("\ufeff" + GUIDE, "\ufeff" + CHECKS)[0], 0)
 
     def test_a_bad_guide_fails(self):
         self.assertEqual(self.check(GUIDE.replace("### Say it", "### Speak"), CHECKS)[0], 1)

@@ -61,7 +61,7 @@ Hello, world!
 **Commands**
 
 - A `bash` block gets run. A `text` block is only shown. No other kind is allowed in a step, so a typo can't make the runner skip a command.
-- Each block holds one command. A failure then points at the command that caused it. A command can take up several lines if they end in `\`, `&&` or `|`, or if it writes a file with `<<'EOF'`.
+- Each block holds one command. A failure then points at the command that caused it. Join commands with `&&` if they belong together, but not with `;`, `||` or `&`, which can hide a failure. A command can take up several lines if they end in `\`, `&&` or `|`, or if it writes a file with `<<'EOF'`.
 - Commands are indented with spaces. Pasted into a terminal, a tab can trigger autocomplete.
 - Avoid pipes. When `curl` fails in `curl ... | sudo tee ...`, the line as a whole still counts as a success, and a dead link goes unnoticed. Save the download to a file instead.
 - A command mentioned in a sentence doesn't get run. If the reader has to run it, give it a block.
@@ -74,11 +74,11 @@ A prompt goes below the command that asks it, on a line of its own:
 - "If it asks `question`, answer `y`." It may not come up. Some prompts only show on one system.
 - "When it asks `question`, press Enter."
 
-The question is copied from the screen. Part of it is enough, as long as no other prompt contains the same words. Any other sentence with "asks" in it is an error, so a prompt can't be missed because of its wording.
+The question is copied from the screen. Part of it is enough, as long as no other prompt contains the same words. In a step, any other sentence with the words "ask", "answer" or "prompt" is an error. That catches a prompt written some other way, which the runner would miss.
 
 **Other sections**
 
-Commands and config outside `## Steps` never get run. A section that has any needs a heading that ends in `(not tested)`, so readers know.
+Commands and config outside `## Steps` never get run. A section that has any needs a heading that ends in `(not tested)`, so readers know. The checker can't tell what's inside a `text` block, so check those yourself.
 
 **Keep out of guides**
 

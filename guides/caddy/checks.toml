@@ -19,11 +19,12 @@
 ]
 
 # If Caddy's source can't be reached, apt can quietly install the system's own
-# Caddy instead. It's years old, but the page would still load.
+# Caddy instead. It's years old, but the page would still load. The line with ***
+# is the installed version, and the line below it says where it came from.
 [[check]]
 step = "Install Caddy"
 name = "Caddy comes from its own package source"
-run = "apt-cache policy caddy"
+run = "apt-cache policy caddy | grep -F -A1 '***'"
 shows = "https://dl.cloudsmith.io/public/caddy/stable"
 
 [[check]]
