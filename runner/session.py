@@ -100,7 +100,7 @@ class Screen:
             at += 1
 
     def write(self, text):
-        if self.away:
+        if self.away or self.phase in ("done", "stray"):  # After a command comes bash's next prompt
             return
         line = self.line.ljust(self.column)
         self.line = (line[:self.column] + text + line[self.column + len(text):])[:KEEP_COLUMNS]
@@ -214,8 +214,8 @@ class Screen:
 class Session:
     """A login that stays open. `command` is what opens it, such as `ssh -tt ...`."""
 
-    def __init__(self, command):
-        self.command = command
+    def __init__(self, command, timeout=60):
+        self.command, self.timeout = command, timeout
         self.process = None
         self.terminal = None
         self.closed = False
@@ -232,7 +232,7 @@ class Session:
     def __exit__(self, *_):
         self.close()
 
-    def start(self, timeout=60):
+    def start(self):
         """Open the login and wait for bash's prompt."""
         import fcntl  # These three don't exist on Windows, where some of the tests run
         import pty
@@ -250,7 +250,7 @@ class Session:
         finally:
             os.close(theirs)
 
-        end = time.monotonic() + timeout
+        end = time.monotonic() + self.timeout
         self.wait_for(lambda: self.screen.can_paste, end)
         # bash shows PS0 when a command starts, and PS1 when it's ready for the next one. The marks
         # go in front of what's there, and go back if the guide resets it, as `source ~/.bashrc` does.
@@ -359,6 +359,10 @@ class Session:
         return result
 
     def close(self):
+        self.closed = True
+        if self.terminal is not None:  # This comes first, because bash ignores being asked to stop
+            os.close(self.terminal)
+            self.terminal = None
         if self.process:
             if self.process.poll() is None:
                 self.process.terminate()
@@ -367,7 +371,3 @@ class Session:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(10)
-        if self.terminal is not None:
-            os.close(self.terminal)
-            self.terminal = None
-        self.closed = True

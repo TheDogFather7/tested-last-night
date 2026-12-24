@@ -52,7 +52,7 @@ class ScreenTests(unittest.TestCase):
         self.assertIsNone(s.status)
         s.begin()
         s.feed(b"$ the command\r\n\x1b]7777;w0rd;start\x07output\r\n\x1b]7777;w0rd;done;4\x07reader@blank:~$ ")
-        self.assertEqual((s.phase, s.status, s.lines), ("done", 4, ["output"]))
+        self.assertEqual((s.phase, s.status, s.text()), ("done", 4, "output"))
 
     def test_a_command_nobody_typed_is_noticed(self):
         s = screen()
@@ -205,10 +205,9 @@ class BashTests(unittest.TestCase):
         self.assertIn("login closed", self.run_it("echo hello").problem)
 
     def test_a_login_that_never_starts(self):
-        with self.assertRaises(SessionError):
-            Session(["false"]).start(timeout=5)
-        with self.assertRaises(SessionError):
-            Session(["sleep", "30"]).start(timeout=1)
+        for command in (["false"], ["sleep", "30"]):
+            with self.assertRaises(SessionError), Session(command, timeout=2):
+                pass
 
 
 if __name__ == "__main__":

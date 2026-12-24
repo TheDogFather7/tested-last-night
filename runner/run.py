@@ -134,13 +134,16 @@ class Listener:
             [*self.machine.login(), f"{sudo}python3 -c {shlex.quote(code)}"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        if select.select([self.process.stdout], [], [], 30)[0] and self.process.stdout.readline() == b"ready\n":
-            return self
+        said = b""
+        if select.select([self.process.stdout], [], [], 30)[0]:
+            said = self.process.stdout.readline()
+            if said == b"ready\n":
+                return self
         try:
-            said = self.process.communicate(timeout=10)[0]
+            said += self.process.communicate(timeout=10)[0]
         except subprocess.TimeoutExpired:
             self.process.kill()
-            said = self.process.communicate()[0]
+            said += self.process.communicate()[0]
         said = said.decode(errors="replace").strip()[-300:]
         if self.process.returncode == 255:  # SSH's own code
             raise NoListener(f"the login failed: {said}")
