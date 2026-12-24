@@ -1,0 +1,504 @@
+"""Test a guide on a blank machine.
+
+    python3 runner/run.py test debian-13 guides/caddy results
+    python3 runner/run.py record results success
+
+`test` starts a blank machine, follows the guide in one login, checks each
+result and deletes the machine. It writes `result.json` and `log.txt`.
+
+`record` adds the verdict of the separate leftovers check and prints a summary.
+A run without that verdict never counts as a pass.
+
+Every run ends in one of three ways:
+
+    pass     every step and every check worked
+    fail     the guide broke, and `failure` says where
+    error    the run itself broke, so it says nothing about the guide
+"""
+
+import hashlib
+import http.client
+import json
+import re
+import secrets
+import select
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from guide import TITLES, load
+from machine import ADDRESS, SYSTEMS, Machine, MachineError, fetch_image, leftovers, scrub
+from session import LIMIT, Session, SessionError
+
+WHOLE_RUN = 45 * 60  # Seconds for every step together
+OUTSIDE_WAIT = 5  # Seconds to wait for an answer from a port that should be blocked
+
+
+class Broken(Exception):
+    """The guide broke. `step` is None if it happened during the restart."""
+
+    def __init__(self, step, message, output="", check=None):
+        super().__init__(message)
+        self.step, self.message, self.output, self.check = step, message, output, check
+
+
+class NoLogin(MachineError):
+    """The machine refused a login. Once a guide has started, that's the guide's doing."""
+
+
+# --- The log ----------------------------------------------------------------
+
+
+class Log:
+    """Prints what happens and saves it to a file, with private details hidden."""
+
+    def __init__(self, path):
+        self.file = open(path, "w", encoding="utf-8")
+
+    def say(self, text=""):
+        text = scrub(text)
+        print(text, flush=True)
+        self.file.write(text + "\n")
+        self.file.flush()
+
+    def show(self, output):
+        # The bar in front stops GitHub from reading a line as one of its own commands
+        for line in output.splitlines():
+            self.say("  | " + line)
+
+    def close(self):
+        self.file.close()
+
+
+def scrubbed(value):
+    """A copy of a result with private details hidden in every piece of text."""
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, dict):
+        return {key: scrubbed(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [scrubbed(item) for item in value]
+    return value
+
+
+# --- Checks -----------------------------------------------------------------
+
+# Sends a word to anyone who connects. It ends when its login does.
+LISTENER = """
+import socket, sys, threading
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", {port}))
+s.listen()
+def serve():
+    while True:
+        try:
+            c = s.accept()[0]
+            c.sendall(b"{word}")
+            c.close()
+        except OSError:
+            pass
+threading.Thread(target=serve, daemon=True).start()
+print("ready", flush=True)
+sys.stdin.read()
+"""
+
+CALLER = """
+import socket
+s = socket.create_connection(("127.0.0.1", {port}), 5)
+s.settimeout(5)
+print(s.recv(100).decode())
+"""
+
+
+class Listener:
+    """A small program on one of the server's ports, for as long as the `with` block lasts."""
+
+    def __init__(self, machine, port):
+        self.machine, self.port = machine, port
+        self.word = secrets.token_hex(8)
+
+    def __enter__(self):
+        sudo = "sudo " if self.port < 1024 else ""  # Only root can use the low ports
+        code = LISTENER.format(port=self.port, word=self.word)
+        self.process = subprocess.Popen(
+            [*self.machine.login(), f"{sudo}python3 -c {shlex.quote(code)}"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        if select.select([self.process.stdout], [], [], 30)[0] and self.process.stdout.readline() == b"ready\n":
+            return self
+        try:
+            said = self.process.communicate(timeout=10)[0]
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            said = self.process.communicate()[0]
+        said = said.decode(errors="replace").strip()[-300:]
+        if self.process.returncode == 255:  # SSH's own code
+            raise NoLogin(f"the login failed: {said}")
+        raise MachineError(f"can't start a program on port {self.port} to test it with: {said}")
+
+    def __exit__(self, *_):
+        try:
+            self.process.communicate(timeout=10)  # Closes its input, which ends it
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.communicate()
+
+    def answers_inside(self):
+        """Whether the server itself can reach the program."""
+        try:
+            done = self.machine.run(f"python3 -c {shlex.quote(CALLER.format(port=self.port))}", timeout=30)
+        except subprocess.TimeoutExpired:
+            return False
+        return done.returncode == 0 and done.stdout.strip() == self.word
+
+
+def from_outside(machine, port, wait=OUTSIDE_WAIT):
+    """Connect to a port from outside the server. Returns what came back.
+
+    QEMU accepts the connection even when nothing answers inside, so only data
+    that arrives counts as reaching the server.
+    """
+    import socket
+
+    got, end = b"", time.monotonic() + wait
+    try:
+        with socket.create_connection(("127.0.0.1", machine.outside[port]), wait) as s:
+            while (left := end - time.monotonic()) > 0 and len(got) < 1000:
+                s.settimeout(left)
+                data = s.recv(1000)
+                if not data:
+                    break
+                got += data
+    except ConnectionRefusedError as e:
+        raise MachineError(f"QEMU isn't passing on port {port}") from e
+    except OSError:
+        pass  # It timed out or was cut off, so nothing more is coming
+    return got
+
+
+def prove_reachable(machine, port):
+    """Make sure a port can be reached before the guide starts.
+
+    Otherwise a fault in the test setup would look just like a firewall.
+    """
+    with Listener(machine, port) as listener:
+        if from_outside(machine, port) != listener.word.encode():
+            raise MachineError(f"port {port} can't be reached on a blank machine, so there's no way to test that a guide blocks it")
+
+
+def check_run(machine, check):
+    """Returns what went wrong, or None, and the output."""
+    try:
+        done = machine.run(check.run, timeout=60)
+    except subprocess.TimeoutExpired:
+        return "it didn't finish within 60 seconds", ""
+    output = done.stdout + done.stderr
+    if done.returncode == 255:
+        return "the login failed, or the command ended with error code 255", output
+    if done.returncode:
+        return f"it ended with error code {done.returncode}", output
+    if check.shows and check.shows not in output:
+        return f"the output doesn't contain {check.shows!r}", output
+    return None, output
+
+
+def check_visit(machine, check):
+    url = urlsplit(check.visit)
+    port = url.port or 80
+    path = (url.path or "/") + (f"?{url.query}" if url.query else "")
+    # A reader's browser asks for the server by its address, so this does too
+    host = ADDRESS if port == 80 else f"{ADDRESS}:{port}"
+    connection = http.client.HTTPConnection("127.0.0.1", machine.outside[port], timeout=10)
+    try:
+        connection.request("GET", path, headers={"Host": host})
+        answer = connection.getresponse()
+        body = answer.read(1 << 20).decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException) as e:
+        return f"the page didn't load: {type(e).__name__}", str(e)
+    finally:
+        connection.close()
+    if answer.status != 200:
+        return f"the server answered with {answer.status} {answer.reason}, not a page", body
+    if check.shows not in body:
+        return f"the page doesn't contain {check.shows!r}", body
+    return None, body
+
+
+def check_blocked_port(machine, check):
+    port = check.blocked_port
+    try:
+        with Listener(machine, port) as listener:
+            if not listener.answers_inside():
+                raise MachineError(f"the program on port {port} doesn't answer on the server itself")
+            got = from_outside(machine, port)
+            if not listener.answers_inside():
+                raise MachineError(f"the program on port {port} stopped during the check")
+    except NoLogin as e:
+        return str(e), ""
+    if got:
+        return f"port {port} can be reached from outside", ""
+    return None, "It answers on the server itself, and nothing comes back from outside"
+
+
+def do_check(machine, check):
+    """Do one check. Returns what to save about it."""
+    began = time.monotonic()
+    if check.run is not None:
+        problem, output = check_run(machine, check)
+    elif check.visit is not None:
+        problem, output = check_visit(machine, check)
+    else:
+        problem, output = check_blocked_port(machine, check)
+    return {
+        "name": check.name, "after_restart": check.after_restart, "passed": problem is None,
+        "problem": problem, "output": output, "seconds": round(time.monotonic() - began, 1),
+    }
+
+
+# --- Following a guide ------------------------------------------------------
+
+
+def ports_to_forward(checks):
+    ports = {c.blocked_port for c in checks if c.blocked_port}
+    return ports | {urlsplit(c.visit).port or 80 for c in checks if c.visit}
+
+
+def run_checks(machine, checks, step, record, log):
+    """Do some of a step's checks. The first one that fails breaks the guide."""
+    failed = None
+    for check in checks:
+        try:
+            done = do_check(machine, check)
+        except MachineError:
+            if failed and machine.running:
+                break  # Something already failed, and that may be why this one can't be done
+            raise
+        record["checks"].append(done)
+        log.say(f"  {'PASS' if done['passed'] else 'FAIL'}  {check.name}")
+        if not done["passed"]:
+            log.say(f"        {done['problem']}")
+            log.show(done["output"])
+            failed = failed or done
+    if failed:
+        record["status"] = "fail"
+        raise Broken(step.name, failed["problem"], failed["output"], check=failed["name"])
+
+
+def follow(machine, steps, checks, system, records, log):
+    """Follow the steps in one login, then restart if a check needs it. Raises Broken if the guide breaks."""
+    end = time.monotonic() + WHOLE_RUN
+    steps = [step for step in steps if system in step.systems]
+    try:
+        with Session(machine.login("-tt", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4")) as session:
+            for step in steps:
+                record = records[step.name]
+                log.say(f"\nStep: {step.name}")
+                for command in step.commands:
+                    log.say("  $ " + command.text.replace("\n", "\n    "))
+                    ran = session.run(command.text, command.prompts, limit=min(LIMIT, max(1, end - time.monotonic())))
+                    record["commands"].append({
+                        "command": command.text, "line": command.line, "exit": ran.exit, "seconds": ran.seconds,
+                        "answers": ran.answers, "output": ran.output, "problem": ran.problem,
+                    })
+                    log.show(ran.output)
+                    for answer in ran.answers:
+                        log.say(f"  Answered {answer['question']!r} with {answer['answer'] or 'Enter'!r}")
+                    if ran.problem:
+                        log.say(f"  FAIL  {ran.problem}")
+                        record["status"] = "fail"
+                        raise Broken(step.name, ran.problem, ran.output)
+                    log.say(f"  Done in {ran.seconds} s")
+                run_checks(machine, [c for c in checks if c.step == step.name and not c.after_restart], step, record, log)
+                record["status"] = "pass"
+    except SessionError as e:
+        raise MachineError(str(e)) from e
+
+    later = [(step, [c for c in checks if c.step == step.name and c.after_restart]) for step in steps]
+    if any(those for _, those in later):
+        log.say("\nRestarting the server")
+        try:
+            machine.restart()
+        except MachineError as e:
+            if not machine.running:
+                raise
+            raise Broken(None, f"after the restart, {e}") from e
+        log.say(f"  Back up. Services: {machine.wait_for_services()}")
+        for step, those in later:
+            run_checks(machine, those, step, records[step.name], log)
+
+
+def unproven(records, steps, checks, required, system):
+    """Go through the record of a run and look for anything that didn't happen. A pass needs an empty list."""
+    missing = []
+    for step in steps:
+        if system not in step.systems:
+            continue
+        record = records[step.name]
+        if record["status"] != "pass" or [c["command"] for c in record["commands"]] != [c.text for c in step.commands]:
+            missing.append(f'the step "{step.name}" didn\'t finish')
+        missing += [f'a command in "{step.name}" failed' for c in record["commands"] if c["exit"] != 0 or c["problem"]]
+        passed = [c["name"] for c in record["checks"] if c["passed"]]
+        missing += [f'the check "{c.name}" didn\'t pass' for c in checks if c.step == step.name and c.name not in passed]
+    for name in required[system]:
+        if name not in records or records[name]["status"] != "pass":
+            missing.append(f'the required step "{name}" didn\'t run')
+    return missing
+
+
+def fingerprint(folder):
+    """Which version of the guide this is."""
+    version = {name: hashlib.sha256((Path(folder) / name).read_bytes()).hexdigest() for name in ("guide.md", "checks.toml")}
+    done = subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, capture_output=True, text=True)
+    return version | {"commit": done.stdout.strip() or None}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def test(system, folder, log, image=None):
+    """Test one guide on one system. Always returns a result, whatever goes wrong."""
+    result = {
+        "guide": Path(folder).name, "title": None, "system": system, "outcome": "error", "failure": None, "error": None,
+        "started": now(), "finished": None, "version": None, "image": None, "steps": [], "second_check": None,
+    }
+    records, steps, machine = {}, [], None
+    try:
+        result["version"] = fingerprint(folder)
+        title, steps, required, checks, problems = load(folder)
+        if problems:
+            raise MachineError("the guide's format is wrong: " + "; ".join(problems))
+        result["title"] = title
+        for step in steps:
+            status = "not run" if system in step.systems else "other system"
+            records[step.name] = {"name": step.name, "status": status, "commands": [], "checks": []}
+        result["steps"] = list(records.values())
+        log.say(f"{title}, on a blank {TITLES[system]} machine")
+
+        with tempfile.TemporaryDirectory(prefix="images-") as images:
+            path, checksum = image or fetch_image(system, images)
+            result["image"] = {"name": SYSTEMS[system]["image"], "checksum": checksum}
+            machine = Machine(path, ports=ports_to_forward(checks))
+            with machine:
+                try:
+                    machine.wait_for_login()
+                    machine.wait_for_setup()
+                    log.say(f"The machine is up. Services: {machine.wait_for_services()}")
+                    found = machine.run('. /etc/os-release; echo "$ID $VERSION_ID"').stdout.strip()
+                    if found != " ".join(SYSTEMS[system]["os"]):
+                        raise MachineError(f"wrong system: {found}")
+                    for port in sorted({c.blocked_port for c in checks if c.blocked_port}):
+                        prove_reachable(machine, port)
+                    follow(machine, steps, checks, system, records, log)
+                except Broken as e:
+                    if not machine.running:
+                        raise MachineError("the machine stopped by itself") from e
+                    raise
+                except Exception:
+                    log.say(machine.console())
+                    raise
+        if missing := unproven(records, steps, checks, required, system):
+            raise MachineError("the run looked fine, but its record doesn't show it: " + "; ".join(missing))
+        result["outcome"] = "pass"
+    except Broken as e:
+        result["outcome"] = "fail"
+        result["failure"] = {
+            "step": e.step, "check": e.check, "problem": e.message, "output": e.output,
+            "steps_not_run": sum(r["status"] == "not run" for r in records.values()),
+        }
+    except (MachineError, OSError, subprocess.SubprocessError) as e:
+        result["error"] = f"{type(e).__name__}: {e}"
+    except Exception as e:  # A fault in the runner itself
+        log.show(traceback.format_exc())
+        result["error"] = f"the runner crashed: {type(e).__name__}: {e}"
+
+    left = leftovers()
+    if left or (machine and not machine.gone):
+        result["outcome"] = "error"
+        result["error"] = "something was left behind: " + ("; ".join(left) or "the machine")
+    result["finished"] = now()
+    log.say(f"\nResult: {result['outcome'].upper()}")
+    if result["failure"]:
+        log.say(f"  Broke at: {result['failure']['step'] or 'the restart'}")
+        log.say(f"  {result['failure']['problem']}")
+    if result["error"]:
+        log.say(f"  {result['error']}")
+    return scrubbed(result)
+
+
+# --- The summary ------------------------------------------------------------
+
+
+def passed(result):
+    return result["outcome"] == "pass" and result["second_check"] == "success"
+
+
+def fenced(text):
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}text\n{text}\n{fence}"
+
+
+def summary(result):
+    """The result as Markdown, for GitHub's page about the run."""
+    if passed(result):
+        verdict = "PASS"
+    elif result["outcome"] == "fail":
+        verdict = "FAIL"
+    else:
+        verdict = "NO RESULT"
+    lines = [f"## {verdict}: {result['title'] or result['guide']} on {TITLES[result['system']]}", ""]
+    lines += ["| Step | Result | Commands | Checks passed |", "|---|---|---|---|"]
+    for step in result["steps"]:
+        good = sum(c["passed"] for c in step["checks"])
+        name = step["name"].replace("|", "\\|")
+        lines.append(f"| {name} | {step['status']} | {len(step['commands'])} | {good} of {len(step['checks'])} |")
+    if failure := result["failure"]:
+        where = f"the step \"{failure['step']}\"" if failure["step"] else "the restart"
+        if failure["check"]:
+            where += f", at the check \"{failure['check']}\""
+        lines += ["", f"It broke at {where}. {failure['steps_not_run']} steps after it didn't run.", ""]
+        lines += [fenced("\n".join([failure["problem"], *failure["output"].splitlines()[-30:]]))]
+    if result["error"]:
+        lines += ["", "The run itself broke, so this says nothing about the guide.", "", fenced(result["error"])]
+    if result["second_check"] != "success":
+        lines += ["", f"The separate leftovers check said: {result['second_check']}"]
+    if result["image"]:
+        lines += ["", f"Image: `{result['image']['name']}`, checksum `{result['image']['checksum'][:16]}`"]
+    if result["version"]:
+        lines += ["", f"Guide: commit `{(result['version']['commit'] or 'unknown')[:7]}`"]
+    return "\n".join(lines)
+
+
+def main(args):
+    if len(args) == 4 and args[0] == "test" and args[1] in SYSTEMS:
+        # A cancelled job gets SIGTERM. Turn it into an exit, so the machine is still deleted.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+        out = Path(args[3])
+        out.mkdir(parents=True, exist_ok=True)
+        log = Log(out / "log.txt")
+        result = test(args[1], args[2], log)
+        log.close()
+        (out / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        return {"pass": 0, "fail": 1}.get(result["outcome"], 2)
+    if len(args) == 3 and args[0] == "record":
+        path = Path(args[1]) / "result.json"
+        result = json.loads(path.read_text(encoding="utf-8"))
+        result["second_check"] = args[2]
+        path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        print(summary(result))
+        return 0 if passed(result) else 1
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

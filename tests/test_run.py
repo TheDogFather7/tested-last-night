@@ -1,0 +1,242 @@
+"""Tests for the runner that don't need a virtual machine."""
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "runner"))
+
+import run
+from guide import Check, load
+from machine import MachineError
+from session import Ran, SessionError
+
+HERE = Path(__file__).resolve().parent
+
+
+class FakeMachine:
+    """Stands in for a blank machine. `broken` holds the names of what goes wrong."""
+
+    broken = ()
+
+    def __init__(self, image, ports=()):
+        self.outside = {port: port for port in ports}
+        self.running, self.gone = True, False
+
+    def __enter__(self):
+        if "start" in self.broken:
+            raise MachineError("it won't start")
+        return self
+
+    def __exit__(self, *_):
+        self.gone = "delete" not in self.broken
+
+    def wait_for_login(self):
+        pass
+
+    wait_for_setup = wait_for_login
+
+    def wait_for_services(self):
+        return "running"
+
+    def console(self):
+        return "| the console"
+
+    def login(self, *_):
+        return []
+
+    def run(self, command, timeout=60):
+        return SimpleNamespace(returncode=0, stdout="debian 13\n", stderr="")
+
+    def restart(self):
+        if "restart" in self.broken:
+            raise MachineError("no login within 300 seconds")
+        if "restart and stop" in self.broken:
+            self.running = False
+            raise MachineError("the machine stopped by itself, code 1")
+
+
+class FakeSession:
+    broken = {}  # Part of a command, and what happens to it
+
+    def __init__(self, command):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def run(self, command, prompts, limit):
+        for part, what in self.broken.items():
+            if part in command:
+                if isinstance(what, Exception):
+                    raise what
+                return what
+        return Ran("fine at 203.0.113.9\n::error::x", 0.1, 0)
+
+
+class RunTests(unittest.TestCase):
+    def go(self, machine=(), session=None, check=None, reachable=None, guide="works"):
+        def fake_check(machine, wanted):
+            problem = (check or {}).get(wanted.name)
+            if isinstance(problem, Exception):
+                raise problem
+            return {"name": wanted.name, "after_restart": wanted.after_restart, "passed": problem is None,
+                    "problem": problem, "output": "", "seconds": 0}
+
+        FakeMachine.broken, FakeSession.broken = machine, session or {}
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as printed, \
+                mock.patch.object(run, "Machine", FakeMachine), mock.patch.object(run, "Session", FakeSession), \
+                mock.patch.object(run, "do_check", fake_check), mock.patch.object(run, "leftovers", lambda: []), \
+                mock.patch.object(run, "prove_reachable", mock.Mock(side_effect=reachable)):
+            log = run.Log(Path(folder) / "log.txt")
+            result = run.test("debian-13", HERE / "guides" / guide, log, image=("image", "abc123"))
+            log.close()
+            self.printed = printed.getvalue()
+        return result
+
+    def test_a_pass_records_everything(self):
+        result = self.go()
+        self.assertEqual((result["outcome"], result["failure"], result["error"]), ("pass", None, None))
+        self.assertEqual(result["image"]["checksum"], "abc123")
+        self.assertEqual(len(result["version"]["guide.md"]), 64)
+        by_name = {s["name"]: s for s in result["steps"]}
+        self.assertEqual(by_name["Skip this on Debian"]["status"], "other system")
+        self.assertEqual(by_name["Skip this on Ubuntu"]["status"], "pass")
+        self.assertEqual(sum(len(s["checks"]) for s in result["steps"]), 6)
+
+    def test_nothing_private_and_no_github_commands_get_out(self):
+        result = self.go()
+        for text in (self.printed, json.dumps(result)):
+            self.assertNotIn("203.0.113.9", text)
+        self.assertFalse([line for line in self.printed.splitlines() if line.lstrip().startswith("::")])
+
+    def test_a_failed_command_names_its_step(self):
+        result = self.go(session={"apt install": Ran("E: no such package", 1, 100, [], "it ended with error code 100")})
+        self.assertEqual(result["outcome"], "fail")
+        self.assertEqual(result["failure"]["step"], "Install a firewall")
+        self.assertEqual(result["failure"]["output"], "E: no such package")
+        self.assertEqual(result["failure"]["steps_not_run"], 2)
+
+    def test_a_failed_check_names_its_step(self):
+        result = self.go(check={"You can still log in": "it ended with error code 255"})
+        self.assertEqual((result["outcome"], result["failure"]["check"]), ("fail", "You can still log in"))
+        result = self.go(check={"The page is back after a restart": "gone"})
+        self.assertEqual((result["outcome"], result["failure"]["step"]), ("fail", "Put a page online"))
+
+    def test_a_check_that_cant_be_done_doesnt_hide_one_that_failed(self):
+        result = self.go(check={"You can still log in": "no", "Other ports are blocked": MachineError("can't tell")})
+        self.assertEqual((result["outcome"], result["failure"]["check"]), ("fail", "You can still log in"))
+
+    def test_trouble_with_the_test_itself_isnt_the_guides_fault(self):
+        for trouble in (
+            {"machine": ["start"]}, {"machine": ["restart and stop"]}, {"machine": ["delete"]},
+            {"session": {"mkdir": SessionError("no prompt")}}, {"session": {"mkdir": ZeroDivisionError("a bug")}},
+            {"check": {"Other ports are blocked": MachineError("can't tell")}}, {"reachable": MachineError("no")},
+        ):
+            with self.subTest(trouble):
+                result = self.go(**trouble)
+                self.assertEqual((result["outcome"], result["failure"]), ("error", None))
+                self.assertTrue(result["error"])
+
+    def test_no_login_after_the_restart_is_the_guides_fault(self):
+        result = self.go(machine=["restart"])
+        self.assertEqual((result["outcome"], result["failure"]["step"]), ("fail", None))
+
+    def test_a_guide_with_format_problems_never_starts_a_machine(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "guide.md").write_text("# Nothing\n")
+            (Path(folder) / "checks.toml").write_text("")
+            result = self.go(machine=["start"], guide=folder)
+        self.assertIn("format", result["error"])
+
+    def test_a_pass_needs_the_whole_record(self):
+        folder = HERE / "guides" / "works"
+        _, steps, required, checks, _ = load(folder)
+
+        def records():
+            return {
+                s.name: {
+                    "name": s.name, "status": "pass",
+                    "commands": [{"command": c.text, "exit": 0, "problem": None} for c in s.commands],
+                    "checks": [{"name": c.name, "passed": True} for c in checks if c.step == s.name],
+                } for s in steps if "debian-13" in s.systems
+            }
+
+        def missing(change):
+            changed = records()
+            change(changed)
+            return run.unproven(changed, steps, checks, required, "debian-13")
+
+        self.assertEqual(missing(lambda r: None), [])
+        self.assertTrue(missing(lambda r: r["Use them"].update(status="not run")))
+        self.assertTrue(missing(lambda r: r["Use them"]["commands"].clear()))
+        self.assertTrue(missing(lambda r: r["Use them"]["commands"][0].update(exit=1)))
+        self.assertTrue(missing(lambda r: r["Turn on the firewall"]["checks"].pop()))
+
+    def test_checks_look_at_the_exit_code_and_the_text(self):
+        def outcome(code, text, shows=None):
+            machine = mock.Mock()
+            machine.run.return_value = SimpleNamespace(returncode=code, stdout=text, stderr="")
+            return run.check_run(machine, Check("a", "b", run="x", shows=shows))[0]
+
+        self.assertIsNone(outcome(0, "hello", "hell"))
+        self.assertIsNone(outcome(0, ""))
+        self.assertIn("doesn't contain", outcome(0, "bye", "hello"))
+        self.assertIn("error code 1", outcome(1, "hello", "hello"))
+        self.assertIn("login failed", outcome(255, ""))
+
+    def test_the_summary_only_says_pass_when_both_checks_agree(self):
+        result = self.go()
+        for verdict in ("failure", "cancelled", None):
+            result["second_check"] = verdict
+            self.assertFalse(run.passed(result))
+            self.assertNotIn("PASS", run.summary(result))
+        result["second_check"] = "success"
+        self.assertTrue(run.passed(result))
+        self.assertIn("## PASS", run.summary(result))
+        failed = self.go(session={"apt install": Ran("```\nE: broken", 1, 100, [], "it ended with error code 100")})
+        failed["second_check"] = "success"
+        self.assertIn("## FAIL", run.summary(failed))
+        self.assertIn("````text\nit ended with error code 100\n```\nE: broken\n````", run.summary(failed))
+
+
+class VisitTests(unittest.TestCase):
+    """These use a small web server on this computer."""
+
+    def visit(self, answer, shows="hello"):
+        import socket
+        import threading
+
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            c = server.accept()[0]
+            self.asked = c.recv(1000).decode()
+            c.sendall(answer)
+            c.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        machine = SimpleNamespace(outside={80: server.getsockname()[1]})
+        return run.check_visit(machine, Check("a", "b", visit="http://server/", shows=shows))[0]
+
+    def test_visits(self):
+        ok = b"HTTP/1.0 200 OK\r\n\r\n<h1>hello</h1>"
+        self.assertIsNone(self.visit(ok))
+        self.assertIn("Host: 10.0.2.15\r\n", self.asked)
+        self.assertIn("doesn't contain", self.visit(ok, shows="bye"))
+        self.assertIn("404", self.visit(b"HTTP/1.0 404 Not Found\r\n\r\nhello"))
+        self.assertIn("didn't load", self.visit(b""))
+
+
+if __name__ == "__main__":
+    unittest.main()

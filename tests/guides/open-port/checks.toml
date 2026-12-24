@@ -1,0 +1,8 @@
+[required_steps]
+"debian-13" = ["Forget the firewall", "Never get here"]
+"ubuntu-26.04" = ["Forget the firewall", "Never get here"]
+
+[[check]]
+step = "Forget the firewall"
+name = "Other ports are blocked"
+blocked_port = 8080

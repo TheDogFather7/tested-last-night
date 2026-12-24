@@ -1,0 +1,16 @@
+[required_steps]
+"debian-13" = ["Put a page online"]
+"ubuntu-26.04" = ["Put a page online"]
+
+[[check]]
+step = "Put a page online"
+name = "The page loads from outside"
+visit = "http://server/"
+shows = "It's working!"
+
+[[check]]
+step = "Put a page online"
+name = "The page is back after a restart"
+visit = "http://server/"
+shows = "It's working!"
+after_restart = true

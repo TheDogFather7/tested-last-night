@@ -286,11 +286,11 @@ def check_problems(entry):
     if "visit" in entry:
         try:
             url = urlsplit(entry["visit"])
-            good = url.scheme in ("http", "https") and url.hostname == "server" and url.port != 0
+            good = url.scheme == "http" and url.hostname == "server" and url.port != 0
         except ValueError:
             good = False
         if not good:
-            found.append("visit has to be an address like http://server/")
+            found.append("visit has to be an address like http://server/. The runner can't visit https yet")
         if "shows" not in entry:
             found.append("visit needs shows, or a wrong page would pass")
     if "blocked_port" in entry:

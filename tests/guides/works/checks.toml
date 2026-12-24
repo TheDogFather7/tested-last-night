@@ -1,0 +1,42 @@
+[required_steps]
+"debian-13" = ["Remember things", "Use them", "Skip this on Ubuntu", "Install a firewall", "Put a page online", "Turn on the firewall"]
+"ubuntu-26.04" = ["Remember things", "Use them", "Skip this on Debian", "Install a firewall", "Put a page online", "Turn on the firewall"]
+
+[[check]]
+step = "Skip this on Debian"
+name = "Only Ubuntu has this file"
+run = "test -e ~/practice/ubuntu"
+
+[[check]]
+step = "Skip this on Ubuntu"
+name = "Only Debian has this file"
+run = "test -e ~/practice/debian && test ! -e ~/practice/ubuntu"
+
+[[check]]
+step = "Turn on the firewall"
+name = "You can still log in"
+run = "true"
+
+[[check]]
+step = "Turn on the firewall"
+name = "The page loads from outside"
+visit = "http://server/"
+shows = '''It's working! 100% "sure" & $HOME stays as it is'''
+
+[[check]]
+step = "Turn on the firewall"
+name = "Other ports are blocked"
+blocked_port = 8080
+
+[[check]]
+step = "Put a page online"
+name = "The page is back after a restart"
+visit = "http://server/"
+shows = "It's working!"
+after_restart = true
+
+[[check]]
+step = "Turn on the firewall"
+name = "Other ports are still blocked after a restart"
+blocked_port = 8080
+after_restart = true

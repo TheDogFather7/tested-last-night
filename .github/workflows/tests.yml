@@ -1,0 +1,29 @@
+# Checks the format of every guide and runs the tests that don't need a virtual machine.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: Format and tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the format of every guide
+        run: python3 runner/guide.py && python3 runner/guide.py tests/guides/*
+      - name: Run the tests
+        run: python3 -m unittest discover -s tests -v

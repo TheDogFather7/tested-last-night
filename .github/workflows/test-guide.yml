@@ -1,0 +1,90 @@
+# Follows a guide on a blank machine. It only runs when someone starts it by hand.
+# "practice" tests the runner itself, with the small guides in tests/guides.
+name: Test a guide
+
+on:
+  workflow_dispatch:
+    inputs:
+      guide:
+        description: Which guide
+        type: choice
+        options: [practice, caddy]
+        default: practice
+      system:
+        description: Which system
+        type: choice
+        options: [debian-13]
+        default: debian-13
+
+run-name: ${{ inputs.guide }} on ${{ inputs.system }}
+
+permissions: {}
+
+# Naming bash turns on pipefail, so a failure before a pipe still counts
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: ${{ inputs.guide }} on ${{ inputs.system }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    env:
+      GUIDE: ${{ inputs.guide }}
+      SYSTEM: ${{ inputs.system }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Allow hardware virtualization
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+
+      - name: Follow the guide
+        if: inputs.guide != 'practice'
+        timeout-minutes: 60
+        run: python3 runner/run.py test "$SYSTEM" "guides/$GUIDE" results
+
+      - name: Follow the practice guides
+        if: inputs.guide == 'practice'
+        timeout-minutes: 60
+        run: python3 tests/on_machine.py "$SYSTEM" results
+
+      # A second look that doesn't rely on the script above. It skips the folders
+      # that hold GitHub's own software, which take minutes to search.
+      - name: Check that nothing is left behind
+        id: leftovers
+        if: always()
+        run: |
+          bad=0
+          if pgrep -l qemu; then echo 'A virtual machine is still running'; bad=1; fi
+          left="$(sudo find / -xdev \( -path /usr -o -path /opt -o -path /snap -o -path /var/lib \) -prune -o \( -name throwaway.qcow2 -o -name 'blank-machine-*' \) -print 2>/dev/null || true)"
+          echo "Left behind: ${left:-nothing}"
+          if [ -n "$left" ]; then bad=1; fi
+          exit "$bad"
+
+      - name: Add that verdict to the result
+        if: always() && inputs.guide != 'practice'
+        env:
+          VERDICT: ${{ steps.leftovers.outcome }}
+        run: python3 runner/run.py record results "$VERDICT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ inputs.guide }}-${{ inputs.system }}
+          path: results
+          if-no-files-found: error
+          overwrite: true

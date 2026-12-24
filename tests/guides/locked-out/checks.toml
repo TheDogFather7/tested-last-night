@@ -1,0 +1,14 @@
+[required_steps]
+"debian-13" = ["Turn on the firewall"]
+"ubuntu-26.04" = ["Turn on the firewall"]
+
+# This one comes first, so the runner has to blame the guide for a login it needs itself
+[[check]]
+step = "Turn on the firewall"
+name = "Other ports are blocked"
+blocked_port = 8080
+
+[[check]]
+step = "Turn on the firewall"
+name = "You can still log in"
+run = "true"

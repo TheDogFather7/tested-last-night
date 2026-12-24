@@ -35,6 +35,7 @@ SYSTEMS = {
 }
 
 USER = "reader"
+ADDRESS = "10.0.2.15"  # QEMU gives every machine this one. It only means something inside QEMU
 OVERLAY = "throwaway.qcow2"
 
 
@@ -133,10 +134,16 @@ def quiet(*command):
         raise MachineError(f"{command[0]} failed: {done.stderr.strip()}")
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+def free_ports(count):
+    """Different free ports. They're all held at once, so none comes up twice."""
+    held = [socket.socket() for _ in range(count)]
+    try:
+        for s in held:
+            s.bind(("127.0.0.1", 0))
+        return [s.getsockname()[1] for s in held]
+    finally:
+        for s in held:
+            s.close()
 
 
 def user_data(login_key, host_key, host_key_public):
@@ -159,14 +166,20 @@ ssh_keys:
 
 
 class Machine:
-    """One blank machine. Use it in a `with` block, so it's always deleted."""
+    """One blank machine. Use it in a `with` block, so it's always deleted.
 
-    def __init__(self, image, memory_mb=2048, cpus=2, disk="20G"):
+    `ports` are the machine's ports to test from outside. QEMU has to know them
+    before it starts. Afterwards, `outside` says where each one can be reached.
+    """
+
+    def __init__(self, image, ports=(), memory_mb=2048, cpus=2, disk="20G"):
         self.image = Path(image).resolve()
         self.memory_mb, self.cpus, self.disk = memory_mb, cpus, disk
         self.folder = None
         self.process = None
         self.port = None
+        self.ports = sorted({22, *ports})
+        self.outside = {}
 
     def __enter__(self):
         try:
@@ -199,7 +212,9 @@ class Machine:
             "qemu-img", "create", "-q", "-f", "qcow2",
             "-b", str(self.image), "-F", "qcow2", str(f / OVERLAY), self.disk,
         )
-        self.port = free_port()
+        self.outside = dict(zip(self.ports, free_ports(len(self.ports))))
+        self.port = self.outside[22]
+        forwards = "".join(f",hostfwd=tcp:127.0.0.1:{here}-:{there}" for there, here in self.outside.items())
         kind, key = (f / "host.pub").read_text().split()[:2]
         (f / "known_hosts").write_text(f"[127.0.0.1]:{self.port} {kind} {key}\n")
         with open(f / "qemu.log", "wb") as log:
@@ -215,31 +230,40 @@ class Machine:
                     "-serial", f"file:{f / 'console.log'}",
                     "-drive", f"file={f / OVERLAY},if=virtio,format=qcow2",
                     "-drive", f"file={f / 'seed.iso'},if=virtio,format=raw,readonly=on",
-                    "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{self.port}-:22",
+                    "-netdev", f"user,id=net0{forwards}",
                     "-device", "virtio-net-pci,netdev=net0",
                     "-device", "virtio-rng-pci",
                 ],
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             )
 
+    def login(self, *options):
+        """The SSH command that logs in to this machine and no other."""
+        f = self.folder
+        return [
+            "ssh", "-F", "/dev/null", "-p", str(self.port), "-i", str(f / "login"),
+            "-o", "IdentitiesOnly=yes",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", f"UserKnownHostsFile={f / 'known_hosts'}",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "HostKeyAlgorithms=ssh-ed25519",
+            "-o", "ConnectTimeout=5",
+            "-o", "LogLevel=ERROR",
+            *options, f"{USER}@127.0.0.1",
+        ]
+
     def run(self, command, timeout=60):
         """Run a command in a login of its own. Returns the finished process."""
-        f = self.folder
         return subprocess.run(
-            [
-                "ssh", "-F", "/dev/null", "-p", str(self.port), "-i", str(f / "login"),
-                "-o", "IdentitiesOnly=yes",
-                "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=yes",
-                "-o", f"UserKnownHostsFile={f / 'known_hosts'}",
-                "-o", "GlobalKnownHostsFile=/dev/null",
-                "-o", "HostKeyAlgorithms=ssh-ed25519",
-                "-o", "ConnectTimeout=5",
-                "-o", "LogLevel=ERROR",
-                f"{USER}@127.0.0.1", command,
-            ],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+            [*self.login(), command],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout,
         )
+
+    @property
+    def running(self):
+        return self.process is not None and self.process.poll() is None
 
     def boot_id(self):
         """The id Linux gives each start, or None if the login doesn't work yet."""
@@ -279,6 +303,14 @@ class Machine:
                 raise MachineError(f"first-boot setup failed: {done.stdout.strip()}")
             time.sleep(1)
         raise MachineError(f"first-boot setup didn't finish within {timeout} seconds")
+
+    def wait_for_services(self, timeout=180):
+        """Wait until everything that starts with the system has started. Returns how that went."""
+        try:
+            done = self.run("systemctl is-system-running --wait", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return "still starting"
+        return done.stdout.strip() or "unknown"
 
     def restart(self, timeout=300):
         """Restart from the inside, wait for a new boot, and return its id."""
