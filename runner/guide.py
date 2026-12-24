@@ -1,0 +1,345 @@
+"""Guides and their checks.
+
+A guide is a folder with two files. `guide.md` is the page people read, and
+`checks.toml` holds the results to check. `docs/guide-format.md` describes both.
+
+This reads them for the runner. Run it by itself to check their format:
+
+    python3 runner/guide.py                 every guide
+    python3 runner/guide.py guides/caddy    one guide
+"""
+
+import re
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+GUIDES = Path(__file__).resolve().parent.parent / "guides"
+
+# The names readers see for the systems in machine.py
+TITLES = {"debian-13": "Debian 13", "ubuntu-26.04": "Ubuntu 26.04"}
+
+NOT_TESTED = "(not tested)"
+
+
+@dataclass
+class Prompt:
+    text: str
+    answer: str
+    always: bool  # "When it asks" has to come up. "If it asks" may not.
+
+
+@dataclass
+class Command:
+    text: str
+    line: int
+    prompts: list = field(default_factory=list)
+
+
+@dataclass
+class Step:
+    name: str
+    line: int
+    systems: tuple = tuple(TITLES)
+    commands: list = field(default_factory=list)
+
+
+@dataclass
+class Check:
+    step: str
+    name: str
+    run: str | None = None
+    visit: str | None = None
+    blocked_port: int | None = None
+    shows: str | None = None
+    after_restart: bool = False
+
+
+# --- The guide --------------------------------------------------------------
+
+
+def command_count(text):
+    """Count the commands in a block, and say which heredoc never ends, if one doesn't."""
+    count, continues, endings = 0, False, []
+    for line in text.splitlines():
+        if endings:
+            if line == endings[0]:
+                endings.pop(0)
+            continue
+        if not continues and (not line.strip() or line.lstrip().startswith("#")):
+            continue
+        if not continues:
+            count += 1
+        endings = [m[2] for m in re.finditer(r"(?<!<)<<-?\s*(['\"]?)(\w+)\1", line)]
+        # A space after the backslash breaks the command, so it doesn't count as one
+        continues = line.endswith("\\") or line.rstrip().endswith(("|", "&&"))
+    return count, endings[0] if endings else None
+
+
+def read_guide(text):
+    """Read a guide. Returns its title, its steps and a list of problems."""
+    title, steps, problems = None, [], []
+    section = ""  # The "##" heading we're under
+    step = command = fence = None
+    steps_seen = 0
+
+    def problem(message, line=None):
+        problems.append(f"guide.md line {line or number}: {message}")
+
+    for number, line in enumerate(text.splitlines(), 1):
+        # Inside a code block
+        if fence:
+            if re.fullmatch(rf" {{0,3}}{fence['mark'][0]}{{{len(fence['mark'])},}}\s*", line):
+                if fence["runs"]:
+                    body = "\n".join(fence["body"])
+                    count, unfinished = command_count(body)
+                    if unfinished:
+                        problem(f"the text that should end with {unfinished} never does", fence["line"])
+                    elif count == 0:
+                        problem("this block has no command in it", fence["line"])
+                    elif count > 1:
+                        problem("put each command in a block of its own, so a failure names the right one", fence["line"])
+                    if "\t" in body:
+                        problem("use spaces, not tabs. Pasted into a terminal, a tab can trigger autocomplete", fence["line"])
+                    if count:
+                        command = Command(body, fence["line"])
+                        step.commands.append(command)
+                fence = None
+            else:
+                fence["body"].append(line)
+            continue
+
+        # The start of a code block
+        if m := re.match(r"(\s*)(`{3,}|~{3,})\s*(.*?)\s*$", line):
+            indent, mark, language = m.groups()
+            fence = {"mark": mark, "line": number, "body": [], "runs": False}
+            if indent:
+                problem("start code blocks at the beginning of the line")
+            if section == "Steps":
+                if step is None:
+                    problem("this code block comes before the first step")
+                elif language == "bash":
+                    fence["runs"] = True
+                elif language != "text":
+                    problem(f"mark this block as bash to run it or text to only show it, not {language or 'nothing'}")
+            elif language != "text" and not section.endswith(NOT_TESTED):
+                problem(f"nothing here gets tested. Move it into a step, or end the section's heading with {NOT_TESTED}")
+            continue
+
+        # Headings
+        if m := re.match(r"\s{0,3}(#{1,6})(?:\s+(.*?))?(?:\s+#+)?\s*$", line):
+            level, name = len(m[1]), (m[2] or "").strip()
+            if level == 1:
+                if title is not None:
+                    problem("a guide has one title")
+                title = name
+                if not name:
+                    problem("the title is empty")
+            elif level == 2:
+                section, step, command = name, None, None
+                steps_seen += name == "Steps"
+                if name == "Steps" and steps_seen > 1:
+                    problem('a guide has one "## Steps" section')
+            elif section == "Steps":
+                if level > 3:
+                    problem('a step starts with "###" and has no smaller headings inside it')
+                    continue
+                step, command = Step(name, number), None
+                if not name:
+                    problem("this step has no name")
+                elif any(name == other.name for other in steps):
+                    problem(f'another step is already called "{name}"')
+                steps.append(step)
+            continue
+
+        # Anything a reader would see differently from the runner. Inline code is exempt from the last one.
+        if "```" in line or "~~~" in line:
+            problem("a code block can't sit inside a quote, a list or a sentence")
+        if re.fullmatch(r"\s{0,3}(=+|-{2,})\s*", line):
+            problem("no underlined headings or dividing lines. Start headings with #")
+        if re.search(r"<[A-Za-z/!?]", re.sub(r"`[^`]*`", "", line)):
+            problem("no HTML or hidden comments, because readers and the runner have to see the same thing")
+
+        if section != "Steps":
+            continue
+
+        if re.match(r"( {4}|\t)", line) and line.strip():
+            problem("text indented this far can turn into a code block that never runs")
+
+        words = line.strip()
+        if m := re.fullmatch(r"\*\*([^*]+)\*\*", words):
+            systems = [key for key, name in TITLES.items() if m[1] == f"{name} only."]
+            if not systems:
+                choices = " or ".join(f"**{name} only.**" for name in TITLES.values())
+                problem(f"a line in bold has to be {choices}")
+            elif step is None or step.commands or step.systems != tuple(TITLES):
+                problem("this line goes once, at the top of a step")
+            else:
+                step.systems = tuple(systems)
+        elif re.search(r"\b(asks|(will|may|might|can) ask)\b", words):
+            m = re.fullmatch(r"(When|If) it asks `([^`]+)`, (?:answer `([^`]+)`|press Enter)\.", words)
+            if not m:
+                problem("write a prompt on a line of its own, as: When it asks `question`, answer `y`.")
+            elif command is None:
+                problem("a prompt goes below the command that asks it")
+            else:
+                command.prompts.append(Prompt(m[2], m[3] or "", m[1] == "When"))
+
+    if fence:
+        problem("this code block never ends", fence["line"])
+    if title is None:
+        problems.append("guide.md: there's no title")
+    if not steps_seen:
+        problems.append('guide.md: there\'s no "## Steps" section')
+    elif not steps:
+        problems.append("guide.md: there are no steps")
+    for step in steps:
+        if not step.commands:
+            problem(f'the step "{step.name}" has no command', step.line)
+    return title, steps, problems
+
+
+# --- The checks -------------------------------------------------------------
+
+
+def read_checks(text):
+    """Read a checks file. Returns the required steps for each system, the checks and a list of problems."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        return {}, [], [f"checks.toml: {e}"]
+    required, checks, problems = {}, [], []
+
+    for key in data.keys() - {"required_steps", "check"}:
+        problems.append(f'checks.toml: "{key}" isn\'t part of the format')
+
+    table = data.get("required_steps")
+    if not isinstance(table, dict):
+        table = {}
+    for key in table.keys() - TITLES.keys():
+        problems.append(f'checks.toml: [required_steps] has an unknown system, "{key}". Put the name in quotes')
+    for system in TITLES:
+        names = table.get(system)
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            problems.append(f"checks.toml: [required_steps] needs a list of step names for {system}")
+            continue
+        required[system] = names
+        for name in sorted({n for n in names if names.count(n) > 1}):
+            problems.append(f'checks.toml: "{name}" is listed twice for {system}')
+
+    entries = data.get("check")
+    if not isinstance(entries, list) or not entries or not all(isinstance(e, dict) for e in entries):
+        problems.append("checks.toml: there are no checks. Each one starts with [[check]]")
+        entries = []
+    for number, entry in enumerate(entries, 1):
+        label = f'"{entry["name"]}"' if entry.get("name") else f"number {number}"
+        found = check_problems(entry)
+        if any(entry.get("name") == other.name for other in checks):
+            found.append("another check has the same name")
+        problems += [f"checks.toml: check {label}: {message}" for message in found]
+        if not found:
+            checks.append(Check(**entry))
+    return required, checks, problems
+
+
+def check_problems(entry):
+    """What's wrong with one check."""
+    found = []
+    kinds = {
+        "step": str, "name": str, "run": str, "visit": str, "blocked_port": int, "shows": str, "after_restart": bool,
+    }
+    for key, value in entry.items():
+        if key not in kinds:
+            found.append(f'"{key}" isn\'t part of the format')
+        elif type(value) is not kinds[key]:
+            found.append(f"{key} has the wrong kind of value")
+        elif value == "" or (kinds[key] is str and not value.strip()):
+            found.append(f"{key} is empty")
+    for key in ("step", "name"):
+        if key not in entry:
+            found.append(f"{key} is missing")
+    if sum(key in entry for key in ("run", "visit", "blocked_port")) != 1:
+        found.append("it needs exactly one of run, visit or blocked_port")
+    if found:
+        return found
+    if "visit" in entry:
+        url = urlsplit(entry["visit"])
+        if url.scheme not in ("http", "https") or url.hostname != "server":
+            found.append("visit has to be an address like http://server/")
+        if "shows" not in entry:
+            found.append("visit needs shows, or a wrong page would pass")
+    if "blocked_port" in entry:
+        if not 1 <= entry["blocked_port"] <= 65535:
+            found.append("blocked_port isn't a port number")
+        if "shows" in entry:
+            found.append("blocked_port has nothing to show")
+    return found
+
+
+# --- Both together ----------------------------------------------------------
+
+
+def compare(steps, required, checks):
+    """Find checks and required steps that the guide doesn't have."""
+    problems = []
+    by_name = {step.name: step for step in steps}
+    for system, names in required.items():
+        for name in names:
+            if name not in by_name:
+                problems.append(f'checks.toml: {system} requires the step "{name}", which isn\'t in the guide')
+            elif system not in by_name[name].systems:
+                problems.append(f'checks.toml: {system} requires the step "{name}", but the guide skips it there')
+    for check in checks:
+        if check.step not in by_name:
+            problems.append(f'checks.toml: check "{check.name}" belongs to the step "{check.step}", which isn\'t in the guide')
+    return problems
+
+
+def load(folder):
+    """Read a guide's folder. Returns its title, steps, required steps, checks and a list of problems."""
+    texts, problems = {}, []
+    for name in ("guide.md", "checks.toml"):
+        try:
+            texts[name] = (Path(folder) / name).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            problems.append(f"{name}: can't be read ({type(e).__name__})")
+    if problems:
+        return None, [], {}, [], problems
+    title, steps, guide_problems = read_guide(texts["guide.md"])
+    required, checks, checks_problems = read_checks(texts["checks.toml"])
+    problems = guide_problems + checks_problems + compare(steps, required, checks)
+    return title, steps, required, checks, problems
+
+
+def report(folder):
+    """Print what's in a guide and what's wrong with it. Returns True if nothing is."""
+    title, steps, required, checks, problems = load(folder)
+    print(f"{Path(folder).name}: {title or 'no title'}")
+    for step in steps:
+        only = "" if len(step.systems) == len(TITLES) else f", {TITLES[step.systems[0]]} only"
+        commands = f"{len(step.commands)} command{'s' if len(step.commands) != 1 else ''}"
+        print(f"  {step.name or '(no name)'} ({commands}{only})")
+        for check in checks:
+            if check.step == step.name:
+                print(f"    check: {check.name}{' (after a restart)' if check.after_restart else ''}")
+        for system in step.systems:
+            if required and step.name not in required.get(system, []):
+                print(f"    note: not a required step on {TITLES[system]}")
+    for message in problems:
+        print(f"  PROBLEM: {message}")
+    print(f"  {'OK' if not problems else f'{len(problems)} to fix'}")
+    return not problems
+
+
+def main(arguments):
+    folders = [Path(a) for a in arguments] or sorted(p for p in GUIDES.glob("*") if p.is_dir())
+    if not folders:
+        print("There are no guides to check")
+        return 1
+    return 0 if all([report(folder) for folder in folders]) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

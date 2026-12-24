@@ -1,0 +1,63 @@
+# The results to check for guide.md. The format is in docs/guide-format.md.
+
+[required_steps]
+"debian-13" = [
+    "Install the tools",
+    "Add Caddy's package source",
+    "Install Caddy",
+    "Make a page",
+    "Tell Caddy to serve it",
+    "Turn on the firewall",
+]
+"ubuntu-26.04" = [
+    "Install the tools",
+    "Add Caddy's package source",
+    "Install Caddy",
+    "Make a page",
+    "Tell Caddy to serve it",
+    "Turn on the firewall",
+]
+
+# If Caddy's source can't be reached, apt can quietly install the system's own
+# Caddy instead. It's years old, but the page would still load.
+[[check]]
+step = "Install Caddy"
+name = "Caddy comes from its own package source"
+run = "apt-cache policy caddy"
+shows = "https://dl.cloudsmith.io/public/caddy/stable"
+
+[[check]]
+step = "Tell Caddy to serve it"
+name = "The page loads on the server"
+run = "curl -fsS http://localhost/"
+shows = "<h1>Hello from my server</h1>"
+
+# Every check logs in again, so this one fails if the firewall blocks SSH.
+[[check]]
+step = "Turn on the firewall"
+name = "You can still log in"
+run = "true"
+
+[[check]]
+step = "Turn on the firewall"
+name = "The page loads from outside"
+visit = "http://server/"
+shows = "<h1>Hello from my server</h1>"
+
+[[check]]
+step = "Turn on the firewall"
+name = "Other ports are blocked"
+blocked_port = 8080
+
+[[check]]
+step = "Tell Caddy to serve it"
+name = "The page is back after a restart"
+visit = "http://server/"
+shows = "<h1>Hello from my server</h1>"
+after_restart = true
+
+[[check]]
+step = "Turn on the firewall"
+name = "Other ports are still blocked after a restart"
+blocked_port = 8080
+after_restart = true
