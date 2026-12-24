@@ -64,7 +64,8 @@ Hello, world!
 - Each block holds one command. A failure then points at the command that caused it. Join commands with `&&` if they belong together, but not with `;`, `||` or `&`, which can hide a failure. A command can take up several lines if they end in `\`, `&&` or `|`, or if it writes a file with `<<'EOF'`.
 - Commands are indented with spaces. Pasted into a terminal, a tab can trigger autocomplete.
 - No command that opens another shell, such as `sudo -i`, `su - postgres`, `newgrp docker` or `exec bash`. The runner can't follow the guide in there.
-- Avoid pipes. When `curl` fails in `curl ... | sudo tee ...`, the line as a whole still counts as a success, and a dead link goes unnoticed. Save the download to a file instead.
+- Avoid pipes, because only the last command in one decides if the line worked. A download can't go into a pipe at all. When `curl` fails in `curl ... | sudo tee ...`, a dead link goes unnoticed, so save it to a file first.
+- Don't pass `bash`, `sh` or `psql` a list of commands with `<<'EOF'`. One of them can fail unnoticed.
 - A command mentioned in a sentence doesn't get run. If the reader has to run it, give it a block.
 
 **Prompts**
@@ -108,7 +109,7 @@ shows = "Hello"
 |---|---|
 | `run` | The command finishes without an error on the server. It gets a login of its own, so it can't affect the guide |
 | `visit` | The page loads from outside the server. `server` stands for the server's address, as in `http://server/` |
-| `blocked_port` | A program is listening on that port and answers on the server itself, but can't be reached from outside. The runner starts that program for the check and stops it afterwards |
+| `blocked_port` | A program is listening on that port and answers on the server itself, but can't be reached from outside. The runner starts that program for the check and stops it afterwards. Pick a port that nothing from the guide uses, or only on `127.0.0.1` |
 
 It can also have:
 

@@ -78,6 +78,14 @@ EOF
 sudo systemctl enable --now practice
 ```
 
+### Run something private
+
+This one listens on the port that the checks try from outside, but only for the server itself.
+
+```bash
+sudo systemd-run --unit=private python3 -m http.server 8080 --bind 127.0.0.1
+```
+
 ### Turn on the firewall
 
 ```bash

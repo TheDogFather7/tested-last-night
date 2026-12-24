@@ -159,6 +159,9 @@ class Guide(unittest.TestCase):
             "a", "a \\\n  b", "a &&\nb", "a |\nb", "# don't\n\na", "a <<E\nb; c || d\nit's\nE", 'a <<-"E"\nb\nE', "a <<< b",
             "a <<E1 && b <<E2\n1\nE1\n2\nE2", "a <<\\E\nb\nE", "a <<E-F\nb\nE-F", "a 'b; c' 2>&1", "a && b", "a 'x?y&z'",
             "a &> b", "(a && b)", "a |& b", "sudo -u b c -i", "bash a.sh", "sudo sh a.sh", "su b -c 'd e'",
+            "a  # it's fine; really & truly", "a -exec b {} \\;", "a ';' b", "a 'b' \"c; d\" # e", "a#b", "a \\\n  -b # c",
+            "a && sudo -u b-c d", "docker run -d a", "docker compose up -d", "a | grep b", "a | sudo sh", "sudo bash a.sh",
+            "a | sudo tee b <<'E'\nc; d\nE", "sudo -u b psql -c 'c;'", "curl -o a b", "sudo install -m 0755 -d a", "sudo -k",
         ):
             self.assertIsNone(command_problem(text), text)
         for text, message in {
@@ -168,6 +171,12 @@ class Guide(unittest.TestCase):
             "(a); b": "hide", "(a)||b": "hide", "(a)& b": "hide", "a $(b);c": "hide",
             "exec a": "another shell", "newgrp a": "another shell", "sudo su - a": "another shell",
             "sudo -iu a": "another shell", "sudo -s": "another shell", "bash": "another shell",
+            "sudo -i  # b": "another shell", "a && newgrp b": "another shell", "sudo -u a-b bash": "another shell",
+            "sudo -E bash -l": "another shell", "sudo --login": "another shell", "A=b bash": "another shell",
+            "sudo docker exec -it a sh": "another shell", "docker run -it a:1 bash": "another shell",
+            "curl a | sudo sh": "failed download", "sudo curl -fsSL a | sudo gpg -o b": "failed download",
+            "sudo -u a psql <<'E'\nb;\nE": "unnoticed", "a <<E | sudo sh\nb\nE": "unnoticed",
+            "a # b' c'\nd": "own", 'a "b': "quote",
         }.items():
             self.assertIn(message, command_problem(text) or "", text)
 

@@ -10,7 +10,6 @@ This reads them for the runner. Run it by itself to check their format:
 """
 
 import re
-import shlex
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -23,9 +22,6 @@ GUIDES = Path(__file__).resolve().parent.parent / "guides"
 TITLES = {"debian-13": "Debian 13", "ubuntu-26.04": "Ubuntu 26.04"}
 
 NOT_TESTED = "(not tested)"
-
-# Commands that leave the reader in another shell: exec, newgrp, and su, sudo -i or bash with nothing to run
-NEW_SHELL = r"(exec|newgrp)\b|(sudo )?su\b(?!.* -c )|sudo( -u \w+| -\w*[is]\w*( \w+)?)+$|(sudo )?(ba)?sh$"
 
 
 @dataclass
@@ -90,20 +86,53 @@ def command_problem(text):
         return "this command stops partway through"
     if "\t" in text:
         return "use spaces, not tabs. Pasted into a terminal, a tab can trigger autocomplete"
-    words = shlex.shlex("\n".join(shell), posix=True, punctuation_chars=True)
-    words.commenters = ""
-    try:
-        words = list(words)
-    except ValueError:
+    code = bare("\n".join(shell))
+    if re.search(r"['\"]", code):
         return "a quote in this command never closes"
-    for word in words:
-        # Signs next to each other come as one word, such as ");". Take out the harmless uses of &
-        signs = re.sub(r"&&|[<>|]&|&>", "", word) if re.fullmatch(r"[();<>|&]+", word) else ""
-        if ";" in signs or "||" in signs or "&" in signs:
-            return "; || and & can hide a failure. Use a block for each command, or join them with &&"
-    if re.match(NEW_SHELL, " ".join(words)):
-        return "this opens another shell, and the runner can't follow the guide in there"
+    if re.search(r";|\|\||&", re.sub(r"&&|[<>|]&|&>", " ", code)):
+        return "; || and & can hide a failure. Use a block for each command, or join them with &&"
+    for line in code.split("&&"):
+        parts = [part.replace("(", " ").split() for part in line.split("|")]
+        if any(set(part[:3]) & {"curl", "wget"} for part in parts[:-1]):
+            return "a pipe hides a failed download. Save it to a file, then use the file"
+        if "<<" in line.replace("<<<", "") and any(set(part) & {"bash", "sh", "psql"} for part in parts):
+            return "lines passed to another program can fail unnoticed. Use a block for each command"
+        if len(parts) == 1 and opens_shell(parts[0]):
+            return "this opens another shell, and the runner can't follow the guide in there"
     return None
+
+
+def bare(shell):
+    """A command without its comments, and with x in place of anything quoted or escaped."""
+
+    def swap(m):
+        return " " if m[0] == "\\\n" else "" if m[0].startswith("#") else "x"
+
+    return re.sub(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(?<!\S)#[^\n]*", swap, shell, flags=re.S)
+
+
+def opens_shell(words):
+    """Whether a command leaves the reader in another shell, as `sudo -i` does."""
+    while words and re.match(r"\w+=", words[0]):
+        words = words[1:]
+    asks_for_shell = False
+    if words[:1] == ["sudo"]:
+        words = words[1:]
+        while words and words[0].startswith("-"):
+            option, words = words[0], words[1:]
+            asks_for_shell |= bool(re.fullmatch(r"-[a-zA-Z]*[is][a-zA-Z]*|--login|--shell", option))
+            if re.fullmatch(r"-[a-zA-Z]*[ugpChDRT]|--user|--group", option):
+                words = words[1:]  # That option's value
+    if not words:
+        return asks_for_shell
+    name, rest = words[0], words[1:]
+    if name in ("exec", "newgrp"):
+        return True
+    if name == "su":
+        return not {"-c", "--command"} & set(rest)
+    if name == "docker":
+        return len(rest) > 1 and rest[-1] in ("bash", "sh")
+    return name in ("bash", "sh") and all(re.fullmatch(r"-[ils]+|--login", word) for word in rest)
 
 
 def read_guide(text):

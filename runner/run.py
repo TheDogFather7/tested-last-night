@@ -92,12 +92,13 @@ def scrubbed(value):
 
 # --- Checks -----------------------------------------------------------------
 
-# Sends a word to anyone who connects. It ends when its login does.
+# Sends a word to anyone who connects. It ends when its login does. It uses the server's outside
+# address, so it can run next to a database that only listens on 127.0.0.1.
 LISTENER = """
 import socket, sys, threading
 s = socket.socket()
 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(("0.0.0.0", {port}))
+s.bind(("{address}", {port}))
 s.listen()
 def serve():
     while True:
@@ -114,7 +115,7 @@ sys.stdin.read()
 
 CALLER = """
 import socket
-s = socket.create_connection(("127.0.0.1", {port}), 5)
+s = socket.create_connection(("{address}", {port}), 5)
 s.settimeout(5)
 print(s.recv(100).decode())
 """
@@ -129,10 +130,10 @@ class Listener:
 
     def __enter__(self):
         sudo = "sudo " if self.port < 1024 else ""  # Only root can use the low ports
-        code = LISTENER.format(port=self.port, word=self.word)
+        code = LISTENER.format(address=ADDRESS, port=self.port, word=self.word)
         self.process = subprocess.Popen(
             [*self.machine.login(), f"{sudo}python3 -c {shlex.quote(code)}"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0,
         )
         said = b""
         if select.select([self.process.stdout], [], [], 30)[0]:
@@ -159,7 +160,7 @@ class Listener:
     def answers_inside(self):
         """Whether the server itself can reach the program."""
         try:
-            done = self.machine.run(f"python3 -c {shlex.quote(CALLER.format(port=self.port))}", timeout=30)
+            done = self.machine.run(f"python3 -c {shlex.quote(CALLER.format(address=ADDRESS, port=self.port))}", timeout=30)
         except subprocess.TimeoutExpired:
             return False
         return done.returncode == 0 and done.stdout.strip() == self.word

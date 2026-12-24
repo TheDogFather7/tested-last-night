@@ -126,7 +126,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "fail")
         self.assertEqual(result["failure"]["step"], "Install a firewall")
         self.assertEqual(result["failure"]["output"], "E: no such package")
-        self.assertEqual(result["failure"]["steps_not_run"], 2)
+        self.assertEqual(result["failure"]["steps_not_run"], 3)
 
     def test_a_failed_check_names_its_step(self):
         result = self.go(check={"You can still log in": "it ended with error code 255"})

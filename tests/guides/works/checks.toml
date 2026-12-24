@@ -1,6 +1,6 @@
 [required_steps]
-"debian-13" = ["Remember things", "Use them", "Skip this on Ubuntu", "Install a firewall", "Put a page online", "Turn on the firewall"]
-"ubuntu-26.04" = ["Remember things", "Use them", "Skip this on Debian", "Install a firewall", "Put a page online", "Turn on the firewall"]
+"debian-13" = ["Remember things", "Use them", "Skip this on Ubuntu", "Install a firewall", "Put a page online", "Run something private", "Turn on the firewall"]
+"ubuntu-26.04" = ["Remember things", "Use them", "Skip this on Debian", "Install a firewall", "Put a page online", "Run something private", "Turn on the firewall"]
 
 [[check]]
 step = "Skip this on Debian"
