@@ -1,2 +1,5 @@
 # Only Step 1 needed this prompt
 start-prompt.txt
+
+# Python makes these by itself
+__pycache__/
