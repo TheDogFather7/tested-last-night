@@ -1,0 +1,94 @@
+# Step 2's proof that a blank machine can be started on demand.
+# It only runs when someone starts it by hand.
+name: Blank machines
+
+on:
+  workflow_dispatch:
+    inputs:
+      system:
+        description: Which system
+        type: choice
+        options: [both, debian-13, ubuntu-26.04]
+        default: both
+      runs:
+        description: Runs on each system
+        type: choice
+        options: ["1", "5"]
+        default: "1"
+
+permissions: {}
+
+# Naming bash turns on pipefail, so a failure before a pipe still counts
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  blank:
+    name: ${{ matrix.system }} run ${{ matrix.run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ${{ fromJSON(inputs.system == 'both' && '["debian-13","ubuntu-26.04"]' || format('["{0}"]', inputs.system)) }}
+        run: ${{ fromJSON(inputs.runs == '5' && '[1,2,3,4,5]' || '[1]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Allow hardware virtualization
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+
+      - name: Start, log in, restart, delete
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: python3 runner/trial.py run "$SYSTEM" result.json
+
+      # A second look that doesn't rely on the script above
+      - name: Check that nothing is left behind
+        if: always()
+        run: |
+          if pgrep -l qemu; then echo 'A virtual machine is still running'; exit 1; fi
+          left="$(sudo find / -xdev \( -name throwaway.qcow2 -o -name 'blank-machine-*' \) -print 2>/dev/null)"
+          echo "Left behind: ${left:-nothing}"
+          test -z "$left"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.system }}-${{ matrix.run }}
+          path: result.json
+
+  table:
+    name: Table of runs
+    needs: blank
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: results
+      - name: Put the runs in one table
+        env:
+          SYSTEMS: ${{ inputs.system == 'both' && 2 || 1 }}
+          RUNS: ${{ inputs.runs }}
+        run: python3 runner/trial.py table results "$((SYSTEMS * RUNS))" | tee -a "$GITHUB_STEP_SUMMARY"

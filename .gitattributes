@@ -1,0 +1,2 @@
+# The scripts run on Linux, so every text file keeps Linux line endings
+* text=auto eol=lf

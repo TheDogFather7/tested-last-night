@@ -1,0 +1,291 @@
+"""Blank test machines.
+
+Each one is a QEMU virtual machine started from an official cloud image. The
+image is only ever read. Everything the machine writes goes to a throwaway disk
+in a folder of its own, so deleting that folder gets back to blank.
+"""
+
+import hashlib
+import ipaddress
+import os
+import re
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+SYSTEMS = {
+    "debian-13": {
+        "folder": "https://cloud.debian.org/images/cloud/trixie/latest/",
+        "image": "debian-13-genericcloud-amd64.qcow2",
+        "sums": "SHA512SUMS",
+        "hash": "sha512",
+        "os": ("debian", "13"),
+    },
+    "ubuntu-26.04": {
+        "folder": "https://cloud-images.ubuntu.com/releases/resolute/release/",
+        "image": "ubuntu-26.04-server-cloudimg-amd64.img",
+        "sums": "SHA256SUMS",
+        "hash": "sha256",
+        "os": ("ubuntu", "26.04"),
+    },
+}
+
+USER = "reader"
+OVERLAY = "throwaway.qcow2"
+
+
+class MachineError(Exception):
+    """The test machine itself failed. That's an outage, not a broken guide."""
+
+
+# --- Images -----------------------------------------------------------------
+
+
+def published_sum(sums_text, image):
+    """Find an image's checksum in a SHA256SUMS or SHA512SUMS file."""
+    for line in sums_text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("*") == image:
+            return parts[0].lower()
+    raise MachineError(f"no published checksum for {image}")
+
+
+def file_sum(path, kind):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, kind).hexdigest()
+
+
+def fetch_image(system, folder):
+    """Download a system's image and check it. Returns its path and checksum."""
+    spec = SYSTEMS[system]
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / spec["image"]
+    try:
+        with urllib.request.urlopen(spec["folder"] + spec["sums"], timeout=60) as r:
+            wanted = published_sum(r.read().decode(), spec["image"])
+        with urllib.request.urlopen(spec["folder"] + spec["image"], timeout=60) as r:
+            with open(path, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+    except OSError as e:
+        raise MachineError(f"image download failed: {e}") from e
+    if file_sum(path, spec["hash"]) != wanted:
+        path.unlink()
+        raise MachineError("the image doesn't match its published checksum")
+    path.chmod(0o444)
+    return path, wanted
+
+
+# --- Keeping private details out of public logs -----------------------------
+
+
+def scrub(text):
+    """Hide IP addresses and this computer's name."""
+
+    def hide(match):
+        try:
+            ipaddress.ip_address(match.group(0))
+        except ValueError:
+            return match.group(0)
+        return "[address]"
+
+    text = re.sub(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)", hide, text)
+    text = re.sub(r"(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?![\w:])", hide, text)
+    name = socket.gethostname()
+    return text.replace(name, "[host]") if len(name) > 3 else text
+
+
+# --- The machine ------------------------------------------------------------
+
+
+def quiet(*command):
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise MachineError(f"{command[0]} failed: {e}") from e
+    if done.returncode:
+        raise MachineError(f"{command[0]} failed: {done.stderr.strip()}")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def user_data(login_key, host_key, host_key_public):
+    """The cloud-init file: one user with a throwaway key, and a known host key."""
+    private = "\n".join("    " + line for line in host_key.strip().splitlines())
+    return f"""#cloud-config
+users:
+  - name: {USER}
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - {login_key.strip()}
+ssh_pwauth: false
+ssh_keys:
+  ed25519_private: |
+{private}
+  ed25519_public: {host_key_public.strip()}
+"""
+
+
+class Machine:
+    """One blank machine. Use it in a `with` block, so it's always deleted."""
+
+    def __init__(self, image, memory_mb=2048, cpus=2, disk="20G"):
+        self.image = Path(image).resolve()
+        self.memory_mb, self.cpus, self.disk = memory_mb, cpus, disk
+        self.folder = None
+        self.process = None
+        self.port = None
+
+    def __enter__(self):
+        try:
+            self.start()
+        except BaseException:
+            self.delete()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.delete()
+
+    def start(self):
+        if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+            raise MachineError("hardware virtualization isn't available here")
+        self.folder = Path(tempfile.mkdtemp(prefix="blank-machine-"))
+        f = self.folder
+        quiet("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "throwaway", "-f", str(f / "login"))
+        quiet("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "throwaway", "-f", str(f / "host"))
+        (f / "user-data").write_text(
+            user_data(
+                (f / "login.pub").read_text(),
+                (f / "host").read_text(),
+                (f / "host.pub").read_text(),
+            )
+        )
+        (f / "meta-data").write_text(f"instance-id: {f.name}\nlocal-hostname: blank\n")
+        quiet("cloud-localds", str(f / "seed.iso"), str(f / "user-data"), str(f / "meta-data"))
+        quiet(
+            "qemu-img", "create", "-q", "-f", "qcow2",
+            "-b", str(self.image), "-F", "qcow2", str(f / OVERLAY), self.disk,
+        )
+        self.port = free_port()
+        kind, key = (f / "host.pub").read_text().split()[:2]
+        (f / "known_hosts").write_text(f"[127.0.0.1]:{self.port} {kind} {key}\n")
+        with open(f / "qemu.log", "wb") as log:
+            self.process = subprocess.Popen(
+                [
+                    "qemu-system-x86_64",
+                    "-machine", "q35,accel=kvm",
+                    "-cpu", "host",
+                    "-smp", str(self.cpus),
+                    "-m", str(self.memory_mb),
+                    "-display", "none",
+                    "-monitor", "none",
+                    "-serial", f"file:{f / 'console.log'}",
+                    "-drive", f"file={f / OVERLAY},if=virtio,format=qcow2",
+                    "-drive", f"file={f / 'seed.iso'},if=virtio,format=raw,readonly=on",
+                    "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{self.port}-:22",
+                    "-device", "virtio-net-pci,netdev=net0",
+                    "-device", "virtio-rng-pci",
+                ],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            )
+
+    def run(self, command, timeout=60):
+        """Run a command in a login of its own. Returns the finished process."""
+        f = self.folder
+        return subprocess.run(
+            [
+                "ssh", "-F", "/dev/null", "-p", str(self.port), "-i", str(f / "login"),
+                "-o", "IdentitiesOnly=yes",
+                "-o", "BatchMode=yes",
+                "-o", "StrictHostKeyChecking=yes",
+                "-o", f"UserKnownHostsFile={f / 'known_hosts'}",
+                "-o", "GlobalKnownHostsFile=/dev/null",
+                "-o", "HostKeyAlgorithms=ssh-ed25519",
+                "-o", "ConnectTimeout=5",
+                "-o", "LogLevel=ERROR",
+                f"{USER}@127.0.0.1", command,
+            ],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+
+    def boot_id(self):
+        """The id Linux gives each start, or None if the login doesn't work yet."""
+        try:
+            done = self.run("cat /proc/sys/kernel/random/boot_id", timeout=20)
+        except subprocess.TimeoutExpired:
+            return None
+        return done.stdout.strip() or None if done.returncode == 0 else None
+
+    def wait_for_login(self, not_boot=None, timeout=300):
+        """Wait until a login works, and return the boot id.
+
+        With `not_boot`, keep waiting while the machine still reports that boot,
+        because it can answer for a moment before it goes down.
+        """
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if self.process.poll() is not None:
+                raise MachineError(f"the machine stopped by itself, code {self.process.returncode}")
+            boot = self.boot_id()
+            if boot and boot != not_boot:
+                return boot
+            time.sleep(1)
+        raise MachineError(f"no login within {timeout} seconds")
+
+    def restart(self, timeout=300):
+        """Restart from the inside, wait for a new boot, and return its id."""
+        before = self.boot_id()
+        if not before:
+            raise MachineError("no login before the restart")
+        try:
+            self.run("sudo systemctl reboot", timeout=30)
+        except subprocess.TimeoutExpired:
+            pass  # The connection can hang as the machine goes down
+        return self.wait_for_login(not_boot=before, timeout=timeout)
+
+    def console(self, lines=60):
+        """The end of the machine's own console, and anything QEMU complained about."""
+        out = []
+        for name in ("qemu.log", "console.log"):
+            path = self.folder / name if self.folder else None
+            if path and path.exists():
+                text = path.read_text(errors="replace")
+                out += [f"--- {name}"] + text.splitlines()[-lines:]
+        return scrub("\n".join(out))
+
+    def delete(self):
+        """Stop the machine and delete everything it wrote. Safe to call twice."""
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(20)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(20)
+        if self.folder and self.folder.exists():
+            shutil.rmtree(self.folder)
+
+
+def leftovers():
+    """Look for test machines still running, or their files, on this computer."""
+    found = []
+    for path in Path("/proc").glob("[0-9]*/comm"):
+        try:
+            if path.read_text().startswith("qemu-system"):
+                found.append("a virtual machine is still running")
+        except OSError:
+            pass  # That process ended while we were looking
+    for path in Path(tempfile.gettempdir()).glob("blank-machine-*"):
+        found.append(f"{path.name} is still on the disk")
+    return found
