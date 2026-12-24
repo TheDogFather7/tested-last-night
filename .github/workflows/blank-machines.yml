@@ -26,7 +26,7 @@ defaults:
 jobs:
   blank:
     name: ${{ matrix.system }} run ${{ matrix.run }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     permissions:
       contents: read
@@ -53,16 +53,18 @@ jobs:
           sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
 
       - name: Start, log in, restart, delete
+        timeout-minutes: 20
         env:
           SYSTEM: ${{ matrix.system }}
         run: python3 runner/trial.py run "$SYSTEM" result.json
 
-      # A second look that doesn't rely on the script above
+      # A second look that doesn't rely on the script above. It skips the folders
+      # that hold GitHub's own software, which take minutes to search.
       - name: Check that nothing is left behind
         if: always()
         run: |
           if pgrep -l qemu; then echo 'A virtual machine is still running'; exit 1; fi
-          left="$(sudo find / -xdev \( -name throwaway.qcow2 -o -name 'blank-machine-*' \) -print 2>/dev/null)"
+          left="$(sudo find / -xdev \( -path /usr -o -path /opt -o -path /snap -o -path /var/lib \) -prune -o \( -name throwaway.qcow2 -o -name 'blank-machine-*' \) -print 2>/dev/null)"
           echo "Left behind: ${left:-nothing}"
           test -z "$left"
 
@@ -76,7 +78,7 @@ jobs:
     name: Table of runs
     needs: blank
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read

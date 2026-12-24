@@ -29,9 +29,9 @@ class Tests(unittest.TestCase):
         self.assertIn("  ed25519_private: |\n    BEGIN\n    abc\n    END\n  ed25519_public: ssh-ed25519 B y\n", text)
 
     def test_table_never_shows_a_failed_run_as_a_pass(self):
-        row = {"system": "debian-13", "cloud": "AWS", "download": 1, "login": None, "restart": None,
+        row = {"system": "debian-13", "cloud": "AWS", "download": 1, "login": None, "setup": None, "restart": None,
                "deleted": True, "left": [], "ok": False, "error": "no login"}
-        self.assertIn("| no | no | yes | nothing | FAIL: no login |", table([row]))
+        self.assertIn("| no | no | no | yes | nothing | FAIL: no login |", table([row]))
 
 
 if __name__ == "__main__":

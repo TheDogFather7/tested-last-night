@@ -39,7 +39,7 @@ def ask(machine, command, timeout=60):
 def trial(system):
     row = {
         "system": system, "cloud": cloud(), "download": None, "login": None,
-        "restart": None, "deleted": False, "left": None, "ok": False, "error": None,
+        "setup": None, "restart": None, "deleted": False, "left": None, "ok": False, "error": None,
     }
     machine = None
     try:
@@ -58,6 +58,7 @@ def trial(system):
                 found = ask(machine, '. /etc/os-release; echo "$ID $VERSION_ID"')
                 expect(found == " ".join(SYSTEMS[system]["os"]), f"wrong system: {found}")
                 ask(machine, "sudo cloud-init status --wait", timeout=300)
+                row["setup"] = round(time.monotonic() - began, 1)
                 ask(machine, f"test ! -e {MARKER} && touch {MARKER} && sync")
 
                 began = time.monotonic()
@@ -88,14 +89,14 @@ def table(rows):
         return "no" if value is None else f"{value} s"
 
     lines = [
-        "| Run | System | Cloud | Image download | Time until login | Restart | Deleted | Left behind | Result |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Run | System | Cloud | Image download | Time until login | Setup finished | Restart | Deleted | Left behind | Result |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for number, r in enumerate(rows, 1):
         left = "not checked" if r["left"] is None else "; ".join(r["left"]) or "nothing"
         lines.append(
             f"| {number} | {r['system']} | {r['cloud']} | {seconds(r['download'])} | {seconds(r['login'])} "
-            f"| {seconds(r['restart'])} | {'yes' if r['deleted'] else 'no'} | {left} "
+            f"| {seconds(r['setup'])} | {seconds(r['restart'])} | {'yes' if r['deleted'] else 'no'} | {left} "
             f"| {'pass' if r['ok'] else 'FAIL: ' + str(r['error'])} |"
         )
     return "\n".join(lines)
