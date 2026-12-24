@@ -59,8 +59,9 @@ def file_sum(path, kind):
         return hashlib.file_digest(f, kind).hexdigest()
 
 
-def fetch_image(system, folder):
+def fetch_image(system, folder, timeout=600):
     """Download a system's image and check it. Returns its path and checksum."""
+    end = time.monotonic() + timeout
     spec = SYSTEMS[system]
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
@@ -70,7 +71,10 @@ def fetch_image(system, folder):
             wanted = published_sum(r.read().decode(), spec["image"])
         with urllib.request.urlopen(spec["folder"] + spec["image"], timeout=60) as r:
             with open(path, "wb") as f:
-                shutil.copyfileobj(r, f, 1 << 20)
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+                    if time.monotonic() > end:
+                        raise MachineError(f"the image download took over {timeout} seconds")
     except OSError as e:
         raise MachineError(f"image download failed: {e}") from e
     if file_sum(path, spec["hash"]) != wanted:
@@ -86,17 +90,35 @@ def fetch_image(system, folder):
 def scrub(text):
     """Hide IP addresses and this computer's name."""
 
-    def hide(match):
+    def is_address(value):
         try:
-            ipaddress.ip_address(match.group(0))
+            ipaddress.ip_address(value)
         except ValueError:
-            return match.group(0)
-        return "[address]"
+            return False
+        return True
 
-    text = re.sub(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\d)", hide, text)
-    text = re.sub(r"(?<![\w:])[0-9A-Fa-f:]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*(?![\w:])", hide, text)
+    def hide(match):
+        return "[address]" if is_address(match.group(0)) else match.group(0)
+
+    def hide_v6(match):
+        # A label or a full stop can touch the address, as in "addr:fe80::1:"
+        found = match.group(0)
+        if not re.search(r"\d", found) or len(re.findall(r"[0-9A-Fa-f]", found)) < 4:
+            return found  # Too short to be private, and "std::string" isn't an address
+        for start in ("", ":"):
+            for end in ("", ":"):
+                middle = found[len(start):len(found) - len(end)]
+                if found.startswith(start) and found.endswith(end) and is_address(middle):
+                    return f"{start}[address]{end}"
+        return found
+
+    text = re.sub(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?!\.?\d)", hide, text)
+    text = re.sub(r"[0-9A-Fa-f]*:[0-9A-Fa-f:]*:[0-9A-Fa-f]*", hide_v6, text)
+    text = re.sub(r"\bip-\d+-\d+-\d+-\d+(\.[\w-]+)*", "[host]", text)
     name = socket.gethostname()
-    return text.replace(name, "[host]") if len(name) > 3 else text
+    if len(name) > 3:
+        text = re.sub(re.escape(name) + r"(\.[\w-]+)*", "[host]", text, flags=re.I)
+    return text
 
 
 # --- The machine ------------------------------------------------------------
@@ -243,6 +265,21 @@ class Machine:
             time.sleep(1)
         raise MachineError(f"no login within {timeout} seconds")
 
+    def wait_for_setup(self, timeout=300):
+        """Wait until the system's own first-boot setup is finished."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                done = self.run("sudo cloud-init status --wait --long", timeout=end - time.monotonic())
+            except subprocess.TimeoutExpired:
+                break
+            if done.returncode in (0, 2):  # 2 means finished with a warning
+                return
+            if done.returncode != 255:  # 255 is SSH itself. Setup can restart it, so try again
+                raise MachineError(f"first-boot setup failed: {done.stdout.strip()}")
+            time.sleep(1)
+        raise MachineError(f"first-boot setup didn't finish within {timeout} seconds")
+
     def restart(self, timeout=300):
         """Restart from the inside, wait for a new boot, and return its id."""
         before = self.boot_id()
@@ -262,7 +299,14 @@ class Machine:
             if path and path.exists():
                 text = path.read_text(errors="replace")
                 out += [f"--- {name}"] + text.splitlines()[-lines:]
-        return scrub("\n".join(out))
+        # The bar in front stops GitHub from reading a line as one of its own commands
+        return "\n".join("| " + line for line in scrub("\n".join(out)).splitlines())
+
+    @property
+    def gone(self):
+        """True once nothing is running and nothing is on the disk."""
+        stopped = self.process is None or self.process.poll() is not None
+        return stopped and (self.folder is None or not self.folder.exists())
 
     def delete(self):
         """Stop the machine and delete everything it wrote. Safe to call twice."""

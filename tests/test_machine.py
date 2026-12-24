@@ -1,11 +1,12 @@
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "runner"))
 
 from machine import MachineError, published_sum, scrub, user_data
-from trial import table
+from trial import passed, table
 
 
 class Tests(unittest.TestCase):
@@ -21,6 +22,13 @@ class Tests(unittest.TestCase):
         self.assertEqual(scrub("inet6 fe80::1:2/64"), "inet6 [address]/64")
         self.assertEqual(scrub("server 203.0.113.7."), "server [address].")
         self.assertEqual(scrub("203.0.113.7:443"), "[address]:443")
+        self.assertEqual(scrub("host 2001:db8::5: refused"), "host [address]: refused")
+        for text in ("from fe80::1:", "addr:fe80::1", "IPv6:2001:db8::5", "x=2001:db8::5,"):
+            self.assertIn("[address]", scrub(text))
+            self.assertNotIn("::", scrub(text))
+        self.assertEqual(scrub("ip-10-1-0-4.ec2.internal up"), "[host] up")
+        with mock.patch("socket.gethostname", return_value="runner1abc"):
+            self.assertEqual(scrub("on RUNNER1ABC.example.net now"), "on [host] now")
         for text in ("at 12:34:56 today", "version 6.12.57", "std::string"):
             self.assertEqual(scrub(text), text)
 
@@ -30,8 +38,14 @@ class Tests(unittest.TestCase):
 
     def test_table_never_shows_a_failed_run_as_a_pass(self):
         row = {"system": "debian-13", "cloud": "AWS", "download": 1, "login": None, "setup": None, "restart": None,
-               "deleted": True, "left": [], "ok": False, "error": "no login"}
-        self.assertIn("| no | no | no | yes | nothing | FAIL: no login |", table([row]))
+               "deleted": True, "left": [], "second_check": "success", "ok": False, "error": "no\n\nlogin|x"}
+        self.assertIn("| no | no | no | yes | nothing | FAIL: no login\\|x |", table([row]))
+        row.update(ok=True, error=None)
+        self.assertTrue(passed(row))
+        for verdict in ("failure", "cancelled", "skipped", None):
+            row["second_check"] = verdict
+            self.assertFalse(passed(row))
+            self.assertIn("FAIL: the second leftovers check said", table([row]))
 
 
 if __name__ == "__main__":
