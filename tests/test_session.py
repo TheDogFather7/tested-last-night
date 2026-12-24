@@ -62,13 +62,13 @@ class ScreenTests(unittest.TestCase):
 
     def test_an_answered_question_isnt_asked_again(self):
         s = screen("Sure? [y/n] ")
-        self.assertEqual(s.asking(), "Sure? [y/n]")
+        self.assertEqual(s.asking(), ("Sure? [y/n]", True))
         s.answered()
-        self.assertEqual(s.asking(), "")
+        self.assertEqual(s.asking()[0], "")
         s.feed(b"y\r\n")
-        self.assertEqual(s.asking(), "y")
+        self.assertEqual(s.asking(), ("y", False))
         s.feed(b"\r\nReally? ")
-        self.assertEqual(s.asking(), "Really?")
+        self.assertEqual(s.asking(), ("Really?", True))
 
     def test_a_long_output_loses_its_middle(self):
         s = screen("".join(f"line {n}\r\n" for n in range(3 * KEEP_LINES)))
@@ -81,12 +81,13 @@ class ScreenTests(unittest.TestCase):
 @unittest.skipUnless(LINUX, "needs a Linux terminal")
 class BashTests(unittest.TestCase):
     def setUp(self):
+        # The limits are short, so a fault here can't hold everything up
         self.session = Session(["bash", "-i"])
         self.session.start()
         self.addCleanup(self.session.close)
 
     def run_it(self, command, *prompts, **limits):
-        return self.session.run(command, prompts, **limits)
+        return self.session.run(command, prompts, **{"quiet": 15, "limit": 20, **limits})
 
     def good(self, command, *prompts, **limits):
         ran = self.run_it(command, *prompts, **limits)
@@ -149,9 +150,22 @@ class BashTests(unittest.TestCase):
         self.assertIn("never did", self.run_it("echo fine", Prompt("Sure?", "y", True)).problem)
 
     def test_the_question_in_ordinary_output_isnt_answered(self):
-        ran = self.run_it("echo 'Sure?' && echo more", Prompt("Sure?", "y", True))
-        self.assertIn("never did", ran.problem)
-        self.assertEqual(ran.answers, [])
+        for command in ("echo 'Sure?' && echo more", "echo 'Sure? Yes.' && sleep 2"):
+            ran = self.run_it(command, Prompt("Sure?", "y", True))
+            self.assertIn("never did", ran.problem)
+            self.assertEqual(ran.answers, [])
+
+    def test_a_question_with_a_line_break_after_it(self):
+        ran = self.run_it("echo 'Press Enter to go on.' && read a", Prompt("Press Enter", "", True))
+        self.assertIsNone(ran.problem)
+        self.assertEqual(len(ran.answers), 1)
+
+    def test_a_reset_prompt_doesnt_confuse_it(self):
+        self.good("PS1='$ '")
+        self.assertEqual(self.good("echo one"), "one")
+        self.good("PS0='' PS1='> '")
+        self.assertEqual(self.good("echo two"), "two")
+        self.assertIn("error code 1", self.run_it("false").problem)
 
     def test_a_question_the_guide_doesnt_mention_is_a_failure(self):
         ran = self.run_it("read -p 'Which one? ' a", Prompt("Sure?", "y", False), quiet=2)
@@ -179,8 +193,12 @@ class BashTests(unittest.TestCase):
         self.assertIn("event not found", ran.output)
 
     def test_an_answer_nobody_reads_is_noticed(self):
-        ran = self.run_it("printf 'Sure? ' && sleep 2", Prompt("Sure?", "true", True))
-        self.assertIn("ran as a command", ran.problem)
+        for answer in ("true", ""):
+            ran = self.run_it("printf 'Sure? ' && sleep 2", Prompt("Sure?", answer, True))
+            self.assertIn("as a command", ran.problem)
+
+    def test_two_commands_in_one_paste_never_pass(self):
+        self.assertIsNotNone(self.run_it("false\ntrue").problem)
 
     def test_a_closed_login_is_noticed(self):
         self.assertIn("login closed", self.run_it("exit").problem)

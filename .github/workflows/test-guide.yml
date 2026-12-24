@@ -27,13 +27,17 @@ defaults:
 
 jobs:
   test:
-    name: ${{ inputs.guide }} on ${{ inputs.system }}
+    name: ${{ matrix.guide }} on ${{ inputs.system }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 75
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        guide: ${{ fromJSON(inputs.guide == 'practice' && '["works","open-port","locked-out","gone-after-restart"]' || format('["{0}"]', inputs.guide)) }}
     permissions:
       contents: read
     env:
-      GUIDE: ${{ inputs.guide }}
+      GUIDE: ${{ matrix.guide }}
       SYSTEM: ${{ inputs.system }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,13 +58,13 @@ jobs:
 
       - name: Follow the guide
         if: inputs.guide != 'practice'
-        timeout-minutes: 60
+        timeout-minutes: 80
         run: python3 runner/run.py test "$SYSTEM" "guides/$GUIDE" results
 
-      - name: Follow the practice guides
+      - name: Follow the practice guide
         if: inputs.guide == 'practice'
-        timeout-minutes: 60
-        run: python3 tests/on_machine.py "$SYSTEM" results
+        timeout-minutes: 80
+        run: python3 tests/on_machine.py "$SYSTEM" "$GUIDE" results
 
       # A second look that doesn't rely on the script above. It skips the folders
       # that hold GitHub's own software, which take minutes to search.
@@ -79,12 +83,12 @@ jobs:
         if: always() && inputs.guide != 'practice'
         env:
           VERDICT: ${{ steps.leftovers.outcome }}
-        run: python3 runner/run.py record results "$VERDICT" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: python3 runner/run.py record results "$VERDICT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ${{ inputs.guide }}-${{ inputs.system }}
+          name: ${{ matrix.guide }}-${{ inputs.system }}
           path: results
           if-no-files-found: error
           overwrite: true

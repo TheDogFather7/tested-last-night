@@ -6,7 +6,8 @@
 `test` starts a blank machine, follows the guide in one login, checks each
 result and deletes the machine. It writes `result.json` and `log.txt`.
 
-`record` adds the verdict of the separate leftovers check and prints a summary.
+`record` adds the verdict of the separate leftovers check and writes a summary
+for GitHub's page about the run.
 A run without that verdict never counts as a pass.
 
 Every run ends in one of three ways:
@@ -19,6 +20,7 @@ Every run ends in one of three ways:
 import hashlib
 import http.client
 import json
+import os
 import re
 import secrets
 import select
@@ -34,10 +36,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from guide import TITLES, load
-from machine import ADDRESS, SYSTEMS, Machine, MachineError, fetch_image, leftovers, scrub
+from machine import ADDRESS, SYSTEMS, Machine, MachineError, fetch_image, harmless, leftovers, scrub
 from session import LIMIT, Session, SessionError
 
 WHOLE_RUN = 45 * 60  # Seconds for every step together
+STOPPED = "someone or something stopped the run"
 OUTSIDE_WAIT = 5  # Seconds to wait for an answer from a port that should be blocked
 
 
@@ -49,8 +52,8 @@ class Broken(Exception):
         self.step, self.message, self.output, self.check = step, message, output, check
 
 
-class NoLogin(MachineError):
-    """The machine refused a login. Once a guide has started, that's the guide's doing."""
+class NoListener(MachineError):
+    """No program could be started on a port. That works on a blank machine, so after a guide it's the guide's doing."""
 
 
 # --- The log ----------------------------------------------------------------
@@ -63,13 +66,12 @@ class Log:
         self.file = open(path, "w", encoding="utf-8")
 
     def say(self, text=""):
-        text = scrub(text)
+        text = harmless(scrub(text))
         print(text, flush=True)
         self.file.write(text + "\n")
         self.file.flush()
 
     def show(self, output):
-        # The bar in front stops GitHub from reading a line as one of its own commands
         for line in output.splitlines():
             self.say("  | " + line)
 
@@ -141,8 +143,8 @@ class Listener:
             said = self.process.communicate()[0]
         said = said.decode(errors="replace").strip()[-300:]
         if self.process.returncode == 255:  # SSH's own code
-            raise NoLogin(f"the login failed: {said}")
-        raise MachineError(f"can't start a program on port {self.port} to test it with: {said}")
+            raise NoListener(f"the login failed: {said}")
+        raise NoListener(f"can't start a program on port {self.port} to test it with: {said}")
 
     def __exit__(self, *_):
         try:
@@ -237,11 +239,11 @@ def check_blocked_port(machine, check):
     try:
         with Listener(machine, port) as listener:
             if not listener.answers_inside():
-                raise MachineError(f"the program on port {port} doesn't answer on the server itself")
+                return f"a program on port {port} doesn't answer on the server itself", ""
             got = from_outside(machine, port)
-            if not listener.answers_inside():
-                raise MachineError(f"the program on port {port} stopped during the check")
-    except NoLogin as e:
+            if not got and not listener.answers_inside():
+                return f"a program on port {port} stopped answering during the check", ""
+    except NoListener as e:
         return str(e), ""
     if got:
         return f"port {port} can be reached from outside", ""
@@ -275,12 +277,7 @@ def run_checks(machine, checks, step, record, log):
     """Do some of a step's checks. The first one that fails breaks the guide."""
     failed = None
     for check in checks:
-        try:
-            done = do_check(machine, check)
-        except MachineError:
-            if failed and machine.running:
-                break  # Something already failed, and that may be why this one can't be done
-            raise
+        done = do_check(machine, check)
         record["checks"].append(done)
         log.say(f"  {'PASS' if done['passed'] else 'FAIL'}  {check.name}")
         if not done["passed"]:
@@ -303,12 +300,14 @@ def follow(machine, steps, checks, system, records, log):
                 log.say(f"\nStep: {step.name}")
                 for command in step.commands:
                     log.say("  $ " + command.text.replace("\n", "\n    "))
-                    ran = session.run(command.text, command.prompts, limit=min(LIMIT, max(1, end - time.monotonic())))
+                    ran = session.run(command.text, command.prompts, limit=min(LIMIT, end - time.monotonic()))
                     record["commands"].append({
                         "command": command.text, "line": command.line, "exit": ran.exit, "seconds": ran.seconds,
                         "answers": ran.answers, "output": ran.output, "problem": ran.problem,
                     })
                     log.show(ran.output)
+                    if time.monotonic() >= end:  # Slowness all along, so this command isn't to blame
+                        raise MachineError(f"the whole run took over {WHOLE_RUN // 60} minutes")
                     for answer in ran.answers:
                         log.say(f"  Answered {answer['question']!r} with {answer['answer'] or 'Enter'!r}")
                     if ran.problem:
@@ -416,6 +415,8 @@ def test(system, folder, log, image=None):
         }
     except (MachineError, OSError, subprocess.SubprocessError) as e:
         result["error"] = f"{type(e).__name__}: {e}"
+    except (KeyboardInterrupt, SystemExit):
+        result["error"] = STOPPED
     except Exception as e:  # A fault in the runner itself
         log.show(traceback.format_exc())
         result["error"] = f"the runner crashed: {type(e).__name__}: {e}"
@@ -491,10 +492,16 @@ def main(args):
         return {"pass": 0, "fail": 1}.get(result["outcome"], 2)
     if len(args) == 3 and args[0] == "record":
         path = Path(args[1]) / "result.json"
+        if not path.exists():
+            print("NO RESULT: the run never saved one")
+            return 1
         result = json.loads(path.read_text(encoding="utf-8"))
         result["second_check"] = args[2]
         path.write_text(json.dumps(result, indent=2), encoding="utf-8")
-        print(summary(result))
+        if page := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(page, "a", encoding="utf-8") as f:
+                f.write(summary(result) + "\n")
+        print("PASS" if passed(result) else "This run doesn't count as a pass")
         return 0 if passed(result) else 1
     print(__doc__)
     return 2

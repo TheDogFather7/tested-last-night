@@ -63,6 +63,7 @@ Hello, world!
 - A `bash` block gets run. A `text` block is only shown. No other kind is allowed in a step, so a typo can't make the runner skip a command.
 - Each block holds one command. A failure then points at the command that caused it. Join commands with `&&` if they belong together, but not with `;`, `||` or `&`, which can hide a failure. A command can take up several lines if they end in `\`, `&&` or `|`, or if it writes a file with `<<'EOF'`.
 - Commands are indented with spaces. Pasted into a terminal, a tab can trigger autocomplete.
+- No command that opens another shell, such as `sudo -i`, `su - postgres`, `newgrp docker` or `exec bash`. The runner can't follow the guide in there.
 - Avoid pipes. When `curl` fails in `curl ... | sudo tee ...`, the line as a whole still counts as a success, and a dead link goes unnoticed. Save the download to a file instead.
 - A command mentioned in a sentence doesn't get run. If the reader has to run it, give it a block.
 
@@ -74,7 +75,7 @@ A prompt goes below the command that asks it, on a line of its own:
 - "If it asks `question`, answer `y`." It may not come up. Some prompts only show on one system.
 - "When it asks `question`, press Enter."
 
-The question is copied from the screen. Part of it is enough, as long as no other prompt contains the same words. In a step, any other sentence with the words "ask", "answer" or "prompt" is an error. That catches a prompt written some other way, which the runner would miss.
+The question is copied from the screen. Part of it is enough, as long as no other prompt contains the same words. Each prompt line answers one question, so a question that comes up twice needs two. In a step, any other sentence with the words "ask", "answer" or "prompt" is an error. That catches a prompt written some other way, which the runner would miss.
 
 **Other sections**
 
@@ -115,6 +116,8 @@ It can also have:
 - `after_restart = true`: run this check at the very end, after the server has restarted. Without it, a check runs right after its step.
 
 A step without a check still has to finish without an error.
+
+`visit` only works with `http` for now.
 
 Checks test what the reader wants, such as "the page loads". A check on a package name or a version would break on a harmless change, and the repairer can't edit checks.
 

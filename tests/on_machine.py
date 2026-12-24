@@ -1,22 +1,20 @@
 """Test the runner on real blank machines, with the practice guides in tests/guides.
 
-    python3 tests/on_machine.py debian-13 results
+    python3 tests/on_machine.py debian-13 works results
 
 One guide has to pass. The others each have a known fault, and the runner has to
 find it in the right place. None of them uses Caddy's package source.
 """
 
 import json
-import signal
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "runner"))
 
-from machine import SYSTEMS, fetch_image
-from run import Log, test
+from machine import SYSTEMS
+from run import main as main_of_runner
 
 # For each guide: the outcome, the step where it breaks and the check that fails
 EXPECTED = {
@@ -27,26 +25,16 @@ EXPECTED = {
 }
 
 
-def main(system, out):
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    good = True
-    with tempfile.TemporaryDirectory(prefix="images-") as images:
-        image = fetch_image(system, images)
-        for name, expected in EXPECTED.items():
-            folder = Path(out) / name
-            folder.mkdir(parents=True, exist_ok=True)
-            log = Log(folder / "log.txt")
-            result = test(system, HERE / "guides" / name, log, image=image)
-            (folder / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-            failure = result["failure"] or {}
-            found = (result["outcome"], failure.get("step"), failure.get("check"))
-            log.say(f"{'AS EXPECTED' if found == expected else f'WRONG, expected {expected}'}: {name}\n")
-            log.close()
-            good = good and found == expected
-    return 0 if good else 1
+def main(system, name, out):
+    main_of_runner(["test", system, str(HERE / "guides" / name), out])
+    result = json.loads((Path(out) / "result.json").read_text(encoding="utf-8"))
+    failure = result["failure"] or {}
+    found = (result["outcome"], failure.get("step"), failure.get("check"))
+    print("AS EXPECTED" if found == EXPECTED[name] else f"WRONG: expected {EXPECTED[name]}")
+    return 0 if found == EXPECTED[name] else 1
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in SYSTEMS:
+    if len(sys.argv) != 4 or sys.argv[1] not in SYSTEMS or sys.argv[2] not in EXPECTED:
         sys.exit(__doc__)
     sys.exit(main(*sys.argv[1:]))

@@ -122,6 +122,12 @@ def scrub(text):
     return text
 
 
+def harmless(text):
+    """Stop GitHub from reading test output as one of its own commands."""
+    text = re.sub(r"^(?=\s*::)", "| ", text, flags=re.M)
+    return text.replace("##[", "## [")
+
+
 # --- The machine ------------------------------------------------------------
 
 
@@ -331,8 +337,7 @@ class Machine:
             if path and path.exists():
                 text = path.read_text(errors="replace")
                 out += [f"--- {name}"] + text.splitlines()[-lines:]
-        # The bar in front stops GitHub from reading a line as one of its own commands
-        return "\n".join("| " + line for line in scrub("\n".join(out)).splitlines())
+        return "\n".join("| " + line for line in harmless(scrub("\n".join(out))).splitlines())
 
     @property
     def gone(self):

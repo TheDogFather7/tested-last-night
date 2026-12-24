@@ -77,10 +77,10 @@ class FakeSession:
     def run(self, command, prompts, limit):
         for part, what in self.broken.items():
             if part in command:
-                if isinstance(what, Exception):
+                if isinstance(what, BaseException):
                     raise what
                 return what
-        return Ran("fine at 203.0.113.9\n::error::x", 0.1, 0)
+        return Ran("fine at 203.0.113.9\n::error::x\n##[add-mask]x", 0.1, 0)
 
 
 class RunTests(unittest.TestCase):
@@ -117,7 +117,9 @@ class RunTests(unittest.TestCase):
         result = self.go()
         for text in (self.printed, json.dumps(result)):
             self.assertNotIn("203.0.113.9", text)
-        self.assertFalse([line for line in self.printed.splitlines() if line.lstrip().startswith("::")])
+        self.go(session={"mkdir": SessionError("broken\n  ::error::x ##[error]x")})
+        for printed in (self.printed, run.harmless("::a\n  ::b\n\n::c")):
+            self.assertFalse([line for line in printed.splitlines() if line.lstrip().startswith("::") or "##[" in line])
 
     def test_a_failed_command_names_its_step(self):
         result = self.go(session={"apt install": Ran("E: no such package", 1, 100, [], "it ended with error code 100")})
@@ -132,9 +134,30 @@ class RunTests(unittest.TestCase):
         result = self.go(check={"The page is back after a restart": "gone"})
         self.assertEqual((result["outcome"], result["failure"]["step"]), ("fail", "Put a page online"))
 
-    def test_a_check_that_cant_be_done_doesnt_hide_one_that_failed(self):
-        result = self.go(check={"You can still log in": "no", "Other ports are blocked": MachineError("can't tell")})
-        self.assertEqual((result["outcome"], result["failure"]["check"]), ("fail", "You can still log in"))
+    def test_a_blocked_port_check_blames_the_guide_once_it_has_run(self):
+        def outcome(start=None, inside=(True, True), outside=b""):
+            listener = mock.MagicMock()
+            listener.__enter__.return_value.answers_inside.side_effect = inside
+            listener.__enter__.side_effect = start
+            with mock.patch.object(run, "Listener", return_value=listener), \
+                    mock.patch.object(run, "from_outside", return_value=outside):
+                return run.check_blocked_port(None, Check("a", "b", blocked_port=8080))[0]
+
+        self.assertIsNone(outcome())
+        self.assertIn("can be reached", outcome(outside=b"word"))
+        self.assertIn("doesn't answer", outcome(inside=(False,)))
+        self.assertIn("stopped answering", outcome(inside=(True, False)))
+        self.assertIn("in use", outcome(start=run.NoListener("in use")))
+
+    def test_a_slow_run_isnt_the_guides_fault(self):
+        with mock.patch.object(run, "WHOLE_RUN", 0):
+            result = self.go(session={"mkdir": Ran("", 0, None, [], "it ran for 0 seconds, and it didn't finish")})
+        self.assertEqual((result["outcome"], result["failure"]), ("error", None))
+
+    def test_a_stopped_run_still_has_a_result(self):
+        for stop in (KeyboardInterrupt(), SystemExit(143)):
+            result = self.go(session={"mkdir": stop})
+            self.assertEqual((result["outcome"], result["error"]), ("error", run.STOPPED))
 
     def test_trouble_with_the_test_itself_isnt_the_guides_fault(self):
         for trouble in (

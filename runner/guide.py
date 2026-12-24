@@ -24,6 +24,9 @@ TITLES = {"debian-13": "Debian 13", "ubuntu-26.04": "Ubuntu 26.04"}
 
 NOT_TESTED = "(not tested)"
 
+# Commands that leave the reader in another shell: exec, newgrp, and su, sudo -i or bash with nothing to run
+NEW_SHELL = r"(exec|newgrp)\b|(sudo )?su\b(?!.* -c )|sudo( -u \w+| -\w*[is]\w*( \w+)?)+$|(sudo )?(ba)?sh$"
+
 
 @dataclass
 class Prompt:
@@ -90,10 +93,16 @@ def command_problem(text):
     words = shlex.shlex("\n".join(shell), posix=True, punctuation_chars=True)
     words.commenters = ""
     try:
-        if {";", "||", "&"} & set(words):
-            return "; || and & can hide a failure. Use a block for each command, or join them with &&"
+        words = list(words)
     except ValueError:
         return "a quote in this command never closes"
+    for word in words:
+        # Signs next to each other come as one word, such as ");". Take out the harmless uses of &
+        signs = re.sub(r"&&|[<>|]&|&>", "", word) if re.fullmatch(r"[();<>|&]+", word) else ""
+        if ";" in signs or "||" in signs or "&" in signs:
+            return "; || and & can hide a failure. Use a block for each command, or join them with &&"
+    if re.match(NEW_SHELL, " ".join(words)):
+        return "this opens another shell, and the runner can't follow the guide in there"
     return None
 
 

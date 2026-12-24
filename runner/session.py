@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 COLUMNS, ROWS = 120, 40
 
 SETTLE = 0.5  # Seconds without output before a question counts as waiting for an answer
+SETTLE_LONG = 10  # The same, when the cursor has moved on to an empty line. Few questions do that
 QUIET = 180  # Seconds without output before a command counts as stuck
 LIMIT = 900  # Seconds a command can take in all
 
@@ -171,16 +172,15 @@ class Screen:
         parts = body.split(";")
         if parts[:2] != ["7777", self.word]:
             return
-        if parts[2] == "start":
-            if self.phase == "typed":
-                self.clear()  # Everything so far was the command itself being typed
-                self.phase = "running"
-            else:
-                self.phase = "stray"
-        elif parts[2] == "done" and self.phase in ("idle", "typed", "running"):
+        if self.phase == "typed" and parts[2] == "start":
+            self.clear()  # Everything so far was the command itself being typed
+            self.phase = "running"
+        elif self.phase in ("idle", "typed", "running") and parts[2] == "done":
             self.status = int(parts[3])
             if self.phase == "running":
                 self.phase = "done"
+        else:
+            self.phase = "stray"  # bash got a line that the runner didn't mean for it
 
     def answered(self):
         """A question was just answered, so don't look at it again."""
@@ -188,7 +188,7 @@ class Screen:
         self.answered_column = len(self.line)
 
     def asking(self):
-        """The last line with anything on it since the last answer."""
+        """The last line with anything on it since the last answer, and whether the cursor is still on it."""
         number = self.dropped + len(self.lines)
         for line in [self.line, *reversed(self.lines[-20:])]:
             if number < self.answered_line:
@@ -196,9 +196,9 @@ class Screen:
             if number == self.answered_line:
                 line = line[self.answered_column:]
             if line.strip():
-                return plain(line)
+                return plain(line), number == self.dropped + len(self.lines)
             number -= 1
-        return ""
+        return "", False
 
     def text(self):
         lines = [*self.lines, self.line.rstrip()]
@@ -252,12 +252,15 @@ class Session:
 
         end = time.monotonic() + timeout
         self.wait_for(lambda: self.screen.can_paste, end)
-        # bash shows PS0 when a command starts, and PS1 when it's ready for the next one.
-        # The guide's reader sees the same prompt as always, because terminals skip these marks.
+        # bash shows PS0 when a command starts, and PS1 when it's ready for the next one. The marks
+        # go in front of what's there, and go back if the guide resets it, as `source ~/.bashrc` does.
         # The space in front keeps the line out of the history.
-        mark = rf"\e]7777;{self.screen.word};"
-        self.screen.phase = "idle"
-        self.send(rf""" PS0='{mark}start\a' PS1='\[{mark}done;$?\a\]'"$PS1" """.rstrip() + "\r")
+        word = self.screen.word
+        mark = rf"\e]7777;{word};"
+        self.send(
+            rf""" PROMPT_COMMAND+=('[[ $PS0 == *{word}* ]] || PS0="{mark}start\a$PS0"; """
+            rf"""[[ $PS1 == *{word}* ]] || PS1="\[{mark}done;\$?\a\]$PS1"')""" + "\r"
+        )
         self.wait_for(lambda: self.screen.status is not None, end)
 
     def wait_for(self, ready, end):
@@ -311,16 +314,15 @@ class Session:
         while screen.phase in ("typed", "running"):
             if self.pump(0.1):
                 last = time.monotonic()
-                continue
             if self.closed:
                 return ran("the login closed while this command was running")
             now = time.monotonic()
             idle = now - last
 
             if screen.phase == "running" and idle >= SETTLE:
-                shown = screen.asking()
-                prompt = next((p for p in waiting if plain(p.text) in shown), None) if shown else None
-                if prompt:
+                shown, there = screen.asking()
+                prompt = next((p for p in waiting if plain(p.text) in shown), None)
+                if prompt and idle >= (SETTLE if there else SETTLE_LONG):
                     screen.answered()
                     self.send(prompt.answer + "\r")
                     waiting.remove(prompt)
@@ -332,7 +334,7 @@ class Session:
             if screen.phase == "typed" and screen.status is not None and idle >= 2:
                 return ran("bash didn't accept this command", screen.status or None)
 
-            if idle >= quiet or now - began >= limit:
+            if screen.phase in ("typed", "running") and (idle >= quiet or now - began >= limit):
                 how_long = f"nothing happened for {quiet} seconds" if idle >= quiet else f"it ran for {limit:.0f} seconds"
                 shown = screen.line.strip()
                 if shown:
@@ -341,17 +343,19 @@ class Session:
 
         status = screen.status
         result = ran(exit=status)
-        if status != 0:
+        if screen.phase == "stray":
+            result.problem = "bash ran more than one command here"
+        elif status != 0:
             result.problem = f"it ended with error code {status}"
         elif missing := [p.text for p in waiting if p.always]:
             result.problem = f"the guide says it asks {missing[0]!r}, but it never did"
         else:
-            # An answer nobody read is left in the terminal, and bash runs it as a command
+            # An answer nobody read is left in the terminal, and bash takes it as a command
             end = time.monotonic() + (SETTLE if answers else 0)
             while time.monotonic() < end and screen.phase == "done":
                 self.pump(0.1)
             if screen.phase == "stray":
-                result.problem = "it left something behind that bash then ran as a command, such as an unread answer"
+                result.problem = "it never read an answer, so bash took that answer as a command"
         return result
 
     def close(self):

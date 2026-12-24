@@ -158,12 +158,16 @@ class Guide(unittest.TestCase):
         for text in (
             "a", "a \\\n  b", "a &&\nb", "a |\nb", "# don't\n\na", "a <<E\nb; c || d\nit's\nE", 'a <<-"E"\nb\nE', "a <<< b",
             "a <<E1 && b <<E2\n1\nE1\n2\nE2", "a <<\\E\nb\nE", "a <<E-F\nb\nE-F", "a 'b; c' 2>&1", "a && b", "a 'x?y&z'",
+            "a &> b", "(a && b)", "a |& b", "sudo -u b c -i", "bash a.sh", "sudo sh a.sh", "su b -c 'd e'",
         ):
             self.assertIsNone(command_problem(text), text)
         for text, message in {
             "a\nb": "own", "a \\ \n  b": "own", "a <<E\nb\nE\nc": "own", "": "no command", "a <<'E'\nb\n E": "end with E",
             "a &&": "partway", "a \\": "partway", "a |": "partway", "a 'b": "quote", "a; b": "hide", "a || true": "hide",
             "a &": "hide", "a x?y&z": "hide",
+            "(a); b": "hide", "(a)||b": "hide", "(a)& b": "hide", "a $(b);c": "hide",
+            "exec a": "another shell", "newgrp a": "another shell", "sudo su - a": "another shell",
+            "sudo -iu a": "another shell", "sudo -s": "another shell", "bash": "another shell",
         }.items():
             self.assertIn(message, command_problem(text) or "", text)
 
