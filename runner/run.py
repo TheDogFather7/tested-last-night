@@ -39,7 +39,7 @@ from urllib.parse import urlsplit
 
 from guide import TITLES, load
 from machine import ADDRESS, SYSTEMS, Machine, MachineError, fetch_image, harmless, leftovers, scrub
-from network import judge, signs
+from network import PROBE, judge, signs
 from session import LIMIT, Session, SessionError
 
 WHOLE_RUN = 45 * 60  # Seconds for every step together
@@ -48,11 +48,14 @@ OUTSIDE_WAIT = 5  # Seconds to wait for an answer from a port that should be blo
 
 
 class Broken(Exception):
-    """The guide broke. `step` is None if it happened during the restart."""
+    """The guide broke. `step` is None if it happened during the restart.
 
-    def __init__(self, step, message, output="", check=None):
+    `check` is what `do_check` saved about the check that failed, and `command` the guide's command that failed.
+    """
+
+    def __init__(self, step, message, output="", check=None, command=None):
         super().__init__(message)
-        self.step, self.message, self.output, self.check = step, message, output, check
+        self.step, self.message, self.output, self.check, self.command = step, message, output, check, command
 
 
 class NoListener(MachineError):
@@ -219,6 +222,17 @@ def check_run(machine, check):
     return None, output
 
 
+def opens_inside(machine, url):
+    """Whether the server itself can open a page, in words. A page that only fails from outside points to a firewall."""
+    try:
+        done = machine.run(f"python3 -c {shlex.quote(PROBE)} {shlex.quote(url)}", timeout=30)
+    except subprocess.TimeoutExpired:
+        return ""
+    if done.returncode == 255:  # SSH's own code, so there was no way to try
+        return ""
+    return ". The server itself can open it" if done.stdout.startswith("answered") else ". The server itself can't open it either"
+
+
 def check_visit(machine, check):
     url = urlsplit(check.visit)
     port = url.port or 80
@@ -231,13 +245,20 @@ def check_visit(machine, check):
         answer = connection.getresponse()
         body = answer.read(1 << 20).decode("utf-8", "replace")
     except (OSError, http.client.HTTPException) as e:
-        return f"the page didn't load: {type(e).__name__}", str(e)
+        if isinstance(e, TimeoutError):
+            why = "nothing came back within 10 seconds"
+        elif isinstance(e, ConnectionError):  # QEMU connects first, and then finds that nothing answers inside
+            why = "nothing answered"
+        else:
+            why = "the answer didn't make sense"
+        inside = opens_inside(machine, f"http://{host}{path}")
+        return f"the page at {check.visit} didn't load from outside: {why}{inside}", f"{type(e).__name__}: {e}"
     finally:
         connection.close()
     if answer.status != 200:
-        return f"the server answered with {answer.status} {answer.reason}, not a page", body
+        return f"visiting {check.visit} from outside gave {answer.status} {answer.reason}, not a page", body
     if check.shows not in body:
-        return f"the page doesn't contain {check.shows!r}", body
+        return f"the page at {check.visit} doesn't contain {check.shows!r}", body
     return None, body
 
 
@@ -267,7 +288,7 @@ def do_check(machine, check):
     else:
         problem, output = check_blocked_port(machine, check)
     return {
-        "name": check.name, "after_restart": check.after_restart, "passed": problem is None,
+        "name": check.name, "command": check.run, "after_restart": check.after_restart, "passed": problem is None,
         "problem": problem, "output": output, "seconds": round(time.monotonic() - began, 1),
     }
 
@@ -288,12 +309,14 @@ def run_checks(machine, checks, step, record, log):
         record["checks"].append(done)
         log.say(f"  {'PASS' if done['passed'] else 'FAIL'}  {check.name}")
         if not done["passed"]:
+            if done["command"]:
+                log.say(f"        It ran: {done['command']}")
             log.say(f"        {done['problem']}")
             log.show(done["output"])
             failed = failed or done
     if failed:
         record["status"] = "fail"
-        raise Broken(step.name, failed["problem"], failed["output"], check=failed["name"])
+        raise Broken(step.name, failed["problem"], failed["output"], check=failed)
 
 
 def follow(machine, steps, checks, system, records, log):
@@ -321,7 +344,7 @@ def follow(machine, steps, checks, system, records, log):
                     if ran.problem:
                         log.say(f"  FAIL  {ran.problem}")
                         record["status"] = "fail"
-                        raise Broken(step.name, ran.problem, ran.output)
+                        raise Broken(step.name, ran.problem, ran.output, command=command)
                     log.say(f"  Done in {ran.seconds} s")
                 run_checks(machine, [c for c in checks if c.step == step.name and not c.after_restart], step, record, log)
                 record["status"] = "pass"
@@ -336,7 +359,7 @@ def follow(machine, steps, checks, system, records, log):
         except MachineError as e:
             if not machine.running:
                 raise
-            raise Broken(None, f"after the restart, {e}") from e
+            raise Broken(None, f"after the restart, {e}", machine.console()) from e
         log.say(f"  Back up. Services: {machine.wait_for_services()}")
         for step, those in later:
             run_checks(machine, those, step, records[step.name], log)
@@ -389,6 +412,33 @@ def network_signs(records, checks):
     return found
 
 
+def service_logs(machine, output, failed_before):
+    """What the services behind a failure wrote to the server's own log.
+
+    When a service rejects its settings, the terminal only says that it failed. The reason is in that log.
+    """
+    try:
+        names = re.findall(r"^Job for (\S+) (?:failed|canceled)", output, re.M)
+        names = names or [name for name in machine.failed_services() if name not in failed_before]
+        found = {name: machine.service_log(name) for name in dict.fromkeys(names[:3])}
+    except (OSError, subprocess.SubprocessError):  # The guide can break the login as well
+        return {}
+    return {name: text for name, text in found.items() if text}
+
+
+def report_on(broken, records, logs):
+    """Everything there is to say about where and how a guide broke."""
+    check, command = broken.check or {}, broken.command
+    checks = records[broken.step]["checks"] if broken.step else []
+    return {
+        "step": broken.step, "check": check.get("name"), "after_restart": check.get("after_restart", broken.step is None),
+        "command": command.text if command else check.get("command"), "line": command.line if command else None,
+        "problem": broken.message, "output": broken.output, "service_logs": logs,
+        "also_failed": [c["name"] for c in checks if not c["passed"] and c["name"] != check.get("name")],
+        "steps_not_run": sum(r["status"] == "not run" for r in records.values()),
+    }
+
+
 def outage(kind, problem, step=None, output=""):
     """`kind` is download, machine, runner or stopped."""
     return {"kind": kind, "problem": problem, "step": step, "output": output}
@@ -397,7 +447,7 @@ def outage(kind, problem, step=None, output=""):
 def attempt(system, steps, required, checks, image, log):
     """Follow the guide once, on a blank machine of its own. Always returns what happened, whatever goes wrong."""
     tried = {"outcome": "outage", "failure": None, "outage": None, "network": [], "steps": []}
-    records, machine = {}, None
+    records, machine, logs = {}, None, {}
     for step in steps:
         status = "not run" if system in step.systems else "other system"
         records[step.name] = {"name": step.name, "status": status, "commands": [], "checks": []}
@@ -415,13 +465,16 @@ def attempt(system, steps, required, checks, image, log):
                 machine.hold_updates()
                 for port in sorted({c.blocked_port for c in checks if c.blocked_port}):
                     prove_reachable(machine, port)
+                failed_before = machine.failed_services()
                 follow(machine, steps, checks, system, records, log)
             except Broken as e:
                 if not machine.running:
                     if "reboot: Power down" in machine.console():  # Linux's last words after `poweroff`
-                        raise Broken(e.step, "the guide switched the server off", e.output) from e
+                        e.message = "the guide switched the server off"
+                        raise
                     raise MachineError("the machine stopped by itself") from e
-                # This needs the machine, so it can't wait until the machine is gone
+                # These need the machine, so they can't wait until it's gone
+                logs = service_logs(machine, e.output, failed_before)
                 tried["network"] = judge(network_signs(records, checks), machine)
                 raise
             except Exception:
@@ -435,11 +488,7 @@ def attempt(system, steps, required, checks, image, log):
         if down:
             tried["outage"] = outage("download", down["said"], down["step"], e.output)
         else:
-            tried["outcome"] = "fail"
-            tried["failure"] = {
-                "step": e.step, "check": e.check, "problem": e.message, "output": e.output,
-                "steps_not_run": sum(r["status"] == "not run" for r in records.values()),
-            }
+            tried["outcome"], tried["failure"] = "fail", report_on(e, records, logs)
     except (MachineError, OSError, subprocess.SubprocessError) as e:
         tried["outage"] = outage("machine", f"{type(e).__name__}: {e}")
     except (KeyboardInterrupt, SystemExit):
@@ -455,11 +504,39 @@ def attempt(system, steps, required, checks, image, log):
     return tried
 
 
+def explain(failure):
+    """The failure report, as pairs of a sentence and the text to show under it. The log and the summary both use it."""
+    where = f"It broke at the step \"{failure['step']}\"" if failure["step"] else "It broke at the restart"
+    if failure["line"]:
+        where += f", at the command on line {failure['line']} of guide.md"
+    if failure["check"]:
+        where += f", at the check \"{failure['check']}\"" + (" after the restart" if failure["after_restart"] else "")
+    problem, left = failure["problem"], failure["steps_not_run"]
+    said = [
+        (where + ".", f"$ {failure['command']}" if failure["command"] else ""),
+        (problem[:1].upper() + problem[1:] + ".", failure["output"]),
+    ]
+    said += [(f"The server's own log about {name}:", text) for name, text in failure["service_logs"].items()]
+    said += [(f'The check "{name}" failed too.', "") for name in failure["also_failed"]]
+    if left:
+        said.append((f"{left} step{'s' if left > 1 else ''} after it didn't run.", ""))
+    return [(sentence, excerpt(text)) for sentence, text in said]
+
+
+def excerpt(text, first=5, last=30):
+    """The start and the end of a long text. What went wrong is mostly near the end, and a page's title at the start."""
+    lines = [line if len(line) <= 500 else line[:500] + " [...]" for line in text.splitlines()]
+    if len(lines) > first + last:
+        lines[first:-last] = [f"[{len(lines) - first - last} lines left out here. They're in log.txt]"]
+    return "\n".join(lines)
+
+
 def say_what_happened(tried, log):
     log.say(f"\nResult: {tried['outcome'].upper()}")
     if tried["failure"]:
-        log.say(f"  Broke at: {tried['failure']['step'] or 'the restart'}")
-        log.say(f"  {tried['failure']['problem']}")
+        for sentence, text in explain(tried["failure"]):
+            log.say("  " + sentence)
+            log.show(text)
     if tried["outage"]:
         log.say(f"  Kind: {tried['outage']['kind']}")
         log.say(f"  {tried['outage']['problem']}")
@@ -532,6 +609,11 @@ def fenced(text):
     return f"{fence}text\n{text}\n{fence}"
 
 
+def literal(text):
+    """Text that looks the same on the page, whatever Markdown or HTML is in it."""
+    return re.sub(r"([!-/:-@\[-`{-~])", r"\\\1", text)
+
+
 def summary(result):
     """The result as Markdown, for GitHub's page about the run."""
     if passed(result):
@@ -543,17 +625,14 @@ def summary(result):
     else:
         verdict = "OUTAGE"
     lines = [f"## {verdict}: {result['title'] or result['guide']} on {TITLES[result['system']]}", ""]
+    if result["failure"]:
+        for sentence, text in explain(result["failure"]):
+            lines += [literal(sentence), "", *([fenced(text), ""] if text else [])]
     lines += ["| Step | Result | Commands | Checks passed |", "|---|---|---|---|"]
     for step in result["steps"]:
         good = sum(c["passed"] for c in step["checks"])
         name = step["name"].replace("|", "\\|")
         lines.append(f"| {name} | {step['status']} | {len(step['commands'])} | {good} of {len(step['checks'])} |")
-    if failure := result["failure"]:
-        where = f"the step \"{failure['step']}\"" if failure["step"] else "the restart"
-        if failure["check"]:
-            where += f", at the check \"{failure['check']}\""
-        lines += ["", f"It broke at {where}. {failure['steps_not_run']} steps after it didn't run.", ""]
-        lines += [fenced("\n".join([failure["problem"], *failure["output"].splitlines()[-30:]]))]
     if out := result["outage"]:
         what = {
             "download": "A download server couldn't be reached", "machine": "The test machine broke",
@@ -563,7 +642,7 @@ def summary(result):
         lines += ["", f"{what}{where}. That says nothing about the guide.", "", fenced(out["problem"])]
     if first := result["first_try"]:
         said = next(sign["said"] for sign in first["network"])
-        lines += ["", "This was the second try, on a new blank machine. The first one hit a network failure:", "", fenced(said)]
+        lines += ["", "This was the second try, on a new blank machine. The first one looked like a network failure:", "", fenced(said)]
     if result["second_check"] != "success":
         lines += ["", f"The separate leftovers check said: {result['second_check']}"]
     if result["image"]:

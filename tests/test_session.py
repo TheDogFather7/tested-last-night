@@ -169,7 +169,7 @@ class BashTests(unittest.TestCase):
 
     def test_a_question_the_guide_doesnt_mention_is_a_failure(self):
         ran = self.run_it("read -p 'Which one? ' a", Prompt("Sure?", "y", False), quiet=2)
-        self.assertIn("doesn't mention: Which one?", ran.problem)
+        self.assertIn("doesn't mention: 'Which one?'. The guide expects 'Sure?'", ran.problem)
         self.assertIsNone(ran.exit)
 
     def test_time_limits(self):

@@ -339,7 +339,11 @@ class Session:
                 how_long = f"nothing happened for {quiet} seconds" if idle >= quiet else f"it ran for {limit:.0f} seconds"
                 shown = screen.line.strip()
                 if shown:
-                    return ran(f"{how_long}, and it may be waiting for an answer the guide doesn't mention: {plain(shown)}", stuck=True)
+                    expected = " or ".join(repr(p.text) for p in waiting)
+                    return ran(
+                        f"{how_long}, and it may be waiting for an answer the guide doesn't mention: {plain(shown)!r}"
+                        + (f". The guide expects {expected}" if expected else ""), stuck=True,
+                    )
                 return ran(f"{how_long}, and it didn't finish", stuck=True)
 
         # An answer nobody read is left in the terminal, and bash takes it as a command. That can

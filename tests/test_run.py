@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ class FakeMachine:
     """Stands in for a blank machine. `broken` holds the names of what goes wrong."""
 
     broken = ()
+    failed = []  # The failed services, each time someone looks
 
     def __init__(self, image, ports=()):
         self.outside = {port: port for port in ports}
@@ -54,6 +56,14 @@ class FakeMachine:
 
     def hold_updates(self):
         pass
+
+    def failed_services(self):
+        return self.failed.pop(0) if self.failed else []
+
+    def service_log(self, name):
+        if "log" in self.broken:
+            raise subprocess.TimeoutExpired("ssh", 60)
+        return f"{name} says why"
 
     def run(self, command, timeout=60):
         return SimpleNamespace(returncode=0, stdout="debian 13\n", stderr="")
@@ -95,7 +105,7 @@ class RunTests(unittest.TestCase):
             problem = (check or {}).get(wanted.name)
             if isinstance(problem, Exception):
                 raise problem
-            return {"name": wanted.name, "after_restart": wanted.after_restart, "passed": problem is None,
+            return {"name": wanted.name, "command": wanted.run, "after_restart": wanted.after_restart, "passed": problem is None,
                     "problem": problem, "output": "", "seconds": 0}
 
         FakeMachine.broken, FakeSession.broken = machine, session or {}
@@ -136,11 +146,64 @@ class RunTests(unittest.TestCase):
         self.assertEqual(result["failure"]["output"], "E: no such package")
         self.assertEqual(result["failure"]["steps_not_run"], 3)
 
+    def test_a_failed_command_is_in_the_report(self):
+        result = self.go(session={"apt install": Ran("E: no such package", 1, 100, [], "it ended with error code 100")})
+        line = (HERE / "guides" / "works" / "guide.md").read_text().splitlines()[result["failure"]["line"]]
+        self.assertEqual((line, result["failure"]["command"]), ("sudo apt install ufw cowsay",) * 2)
+        page, log = run.summary(result), self.printed.split("Result: FAIL")[1]
+        for sentence in (
+            f'It broke at the step "Install a firewall", at the command on line {result["failure"]["line"]} of guide.md.',
+            "It ended with error code 100.", "3 steps after it didn't run.",
+        ):
+            self.assertIn(sentence, log)
+            self.assertIn(run.literal(sentence), page)
+        for text in ("$ sudo apt install ufw cowsay", "E: no such package"):
+            self.assertIn(text, log)
+            self.assertIn(f"```text\n{text}\n```", page)
+        self.assertLess(page.index("no such package"), page.index("| Step |"))  # What broke comes first
+
     def test_a_failed_check_names_its_step(self):
         result = self.go(check={"You can still log in": "it ended with error code 255"})
         self.assertEqual((result["outcome"], result["failure"]["check"]), ("fail", "You can still log in"))
+        self.assertIn("```text\n$ true\n```", run.summary(result))
         result = self.go(check={"The page is back after a restart": "gone"})
         self.assertEqual((result["outcome"], result["failure"]["step"]), ("fail", "Put a page online"))
+        self.assertIn('at the check "The page is back after a restart" after the restart.', self.printed)
+
+    def test_every_check_that_failed_is_in_the_report(self):
+        result = self.go(check={"You can still log in": "no", "Other ports are blocked": "no"})
+        self.assertEqual((result["failure"]["check"], result["failure"]["also_failed"]), ("You can still log in", ["Other ports are blocked"]))
+        self.assertIn('The check "Other ports are blocked" failed too.', self.printed)
+
+    def test_a_service_says_why_it_failed(self):
+        said = 'Job for caddy.service failed.\nSee "systemctl status caddy.service" and "journalctl -xeu caddy.service" for details.'
+        session = {"enable --now": Ran(said, 1, 1, [], "it ended with error code 1")}
+        result = self.go(session=session)
+        self.assertEqual(result["failure"]["service_logs"], {"caddy.service": "caddy.service says why"})
+        for report in (run.summary(result), self.printed):
+            self.assertIn("caddy.service says why", report)
+        # Not being able to find out doesn't change who's to blame
+        result = self.go(session=session, machine=["log"])
+        self.assertEqual((result["outcome"], result["failure"]["service_logs"]), ("fail", {}))
+
+    def test_a_service_that_died_later_says_why_too(self):
+        # One of them had already failed on the blank machine
+        with mock.patch.object(FakeMachine, "failed", [["old.service"], ["old.service", "practice.service"]]):
+            result = self.go(check={"The page loads from outside": "it didn't load"})
+        self.assertEqual(result["failure"]["service_logs"], {"practice.service": "practice.service says why"})
+
+    def test_nothing_in_a_failure_turns_into_formatting(self):
+        problem = "waiting for an answer: '<img src=x> [click](https://example.com) @someone | *now*'"
+        page = run.summary(self.go(session={"apt install": Ran("", 1, None, [], problem)}))
+        self.assertIn(r"\<img src\=x\> \[click\]\(https\:\/\/example\.com\) \@someone \| \*now\*", page)
+
+    def test_a_long_output_keeps_both_ends(self):
+        said = "\n".join(["<title>Not your page</title>", *["x"] * 100, "y" * 5000, "E: the reason"])
+        report = run.summary(self.go(session={"apt install": Ran(said, 1, 1, [], "it ended with error code 1")}))
+        self.assertIn("Not your page", report)
+        self.assertIn("E: the reason", report)
+        self.assertIn("lines left out here", report)
+        self.assertLess(len(report), 3000)
 
     def test_a_blocked_port_check_blames_the_guide_once_it_has_run(self):
         def outcome(start=None, inside=(True, True), outside=b""):
@@ -243,6 +306,8 @@ class RunTests(unittest.TestCase):
     def test_no_login_after_the_restart_is_the_guides_fault(self):
         result = self.go(machine=["restart"])
         self.assertEqual((result["outcome"], result["failure"]["step"]), ("fail", None))
+        self.assertIn("It broke at the restart.", self.printed)
+        self.assertIn("| the console", self.printed)
 
     def test_a_guide_with_format_problems_never_starts_a_machine(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -300,13 +365,13 @@ class RunTests(unittest.TestCase):
         failed = self.go(session={"apt install": Ran("```\nE: broken", 1, 100, [], "it ended with error code 100")})
         failed["second_check"] = "success"
         self.assertIn("## FAIL", run.summary(failed))
-        self.assertIn("````text\nit ended with error code 100\n```\nE: broken\n````", run.summary(failed))
+        self.assertIn("````text\n```\nE: broken\n````", run.summary(failed))
 
 
 class VisitTests(unittest.TestCase):
     """These use a small web server on this computer."""
 
-    def visit(self, answer, shows="hello"):
+    def visit(self, answer, shows="hello", inside="no answer", login=0):
         import socket
         import threading
 
@@ -320,7 +385,8 @@ class VisitTests(unittest.TestCase):
             c.close()
 
         threading.Thread(target=serve, daemon=True).start()
-        machine = SimpleNamespace(outside={80: server.getsockname()[1]})
+        asked = SimpleNamespace(returncode=login, stdout=inside)
+        machine = SimpleNamespace(outside={80: server.getsockname()[1]}, run=lambda command, timeout: asked)
         return run.check_visit(machine, Check("a", "b", visit="http://server/", shows=shows))[0]
 
     def test_visits(self):
@@ -330,6 +396,11 @@ class VisitTests(unittest.TestCase):
         self.assertIn("doesn't contain", self.visit(ok, shows="bye"))
         self.assertIn("404", self.visit(b"HTTP/1.0 404 Not Found\r\n\r\nhello"))
         self.assertIn("didn't load", self.visit(b""))
+
+    def test_a_page_that_doesnt_load_is_tried_on_the_server_too(self):
+        self.assertIn("The server itself can open it", self.visit(b"", inside="answered 200\n"))
+        self.assertIn("The server itself can't open it either", self.visit(b""))
+        self.assertNotIn("itself", self.visit(b"", login=255))  # Nobody could ask
 
 
 if __name__ == "__main__":

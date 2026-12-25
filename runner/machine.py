@@ -10,6 +10,7 @@ import http.client
 import ipaddress
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -318,6 +319,15 @@ class Machine:
         except subprocess.TimeoutExpired:
             return "still starting"
         return done.stdout.strip() or "unknown"
+
+    def failed_services(self):
+        """The services that stopped with an error or keep starting over."""
+        done = self.run("systemctl list-units --type=service --state=failed,auto-restart --plain --no-legend --no-pager")
+        return [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
+
+    def service_log(self, name, lines=20):
+        """The last things a service wrote to the server's own log."""
+        return self.run(f"sudo journalctl -b -u {shlex.quote(name)} -n {lines} --no-pager -o cat").stdout.strip()
 
     def hold_updates(self, timeout=600):
         """Keep the system from looking for updates by itself during a guide.
