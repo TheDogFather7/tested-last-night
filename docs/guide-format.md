@@ -66,6 +66,7 @@ Hello, world!
 - Commands are indented with spaces. Pasted into a terminal, a tab can trigger autocomplete.
 - No command that opens another shell, such as `sudo -i`, `su - postgres`, `newgrp docker` or `exec bash`. The runner can't follow the guide in there.
 - Avoid pipes, because only the last command in one decides if the line worked. A download can't go into a pipe at all. When `curl` fails in `curl ... | sudo tee ...`, a dead link goes unnoticed, so save it to a file first.
+- Give `curl` its `-f` option. Without it, a dead link saves the server's error page as if nothing happened, and a later step gets the blame.
 - Don't pass `bash`, `sh` or `psql` a list of commands with `<<'EOF'`. One of them can fail unnoticed.
 - A command mentioned in a sentence doesn't get run. If the reader has to run it, give it a block.
 

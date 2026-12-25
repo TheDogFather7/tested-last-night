@@ -161,7 +161,8 @@ class Guide(unittest.TestCase):
             "a &> b", "(a && b)", "a |& b", "sudo -u b c -i", "bash a.sh", "sudo sh a.sh", "su b -c 'd e'",
             "a  # it's fine; really & truly", "a -exec b {} \\;", "a ';' b", "a 'b' \"c; d\" # e", "a#b", "a \\\n  -b # c",
             "a && sudo -u b-c d", "docker run -d a", "docker compose up -d", "a | grep b", "a | sudo sh", "sudo bash a.sh",
-            "a | sudo tee b <<'E'\nc; d\nE", "sudo -u b psql -c 'c;'", "curl -o a b", "sudo install -m 0755 -d a", "sudo -k",
+            "a | sudo tee b <<'E'\nc; d\nE", "sudo -u b psql -c 'c;'", "curl -fo a b", "sudo install -m 0755 -d a", "sudo -k",
+            "sudo -u a curl --fail b", "curl --fail-with-body a", "curl -sSLf a", "sudo apt install curl", "apt install curl a", "wget a",
         ):
             self.assertIsNone(command_problem(text), text)
         for text, message in {
@@ -177,6 +178,8 @@ class Guide(unittest.TestCase):
             "curl a | sudo sh": "failed download", "sudo curl -fsSL a | sudo gpg -o b": "failed download",
             "sudo -u a psql <<'E'\nb;\nE": "unnoticed", "a <<E | sudo sh\nb\nE": "unnoticed",
             "a # b' c'\nd": "own", 'a "b': "quote",
+            "curl -o a b": "needs -f", "sudo curl -sSL a": "needs -f", "a && curl b": "needs -f", "curl --fail-early a": "needs -f",
+            "A=b sudo -u c curl d": "needs -f", "curl -o --file a": "needs -f",
         }.items():
             self.assertIn(message, command_problem(text) or "", text)
 

@@ -23,6 +23,9 @@ TITLES = {"debian-13": "Debian 13", "ubuntu-26.04": "Ubuntu 26.04"}
 
 NOT_TESTED = "(not tested)"
 
+# The options that make curl fail when a page is gone
+FAILS = re.compile(r"-[a-zA-Z]*f[a-zA-Z]*|--fail(-with-body)?")
+
 
 @dataclass
 class Prompt:
@@ -95,6 +98,9 @@ def command_problem(text):
         parts = [part.replace("(", " ").split() for part in line.split("|")]
         if any(set(part[:3]) & {"curl", "wget"} for part in parts[:-1]):
             return "a pipe hides a failed download. Save it to a file, then use the file"
+        for words in (after_sudo(part)[0] for part in parts):
+            if words[:1] == ["curl"] and not any(FAILS.fullmatch(word) for word in words):
+                return "curl needs -f. Without it, a dead link saves an error page and a later step gets the blame"
         if "<<" in line.replace("<<<", "") and any(set(part) & {"bash", "sh", "psql"} for part in parts):
             return "lines passed to another program can fail unnoticed. Use a block for each command"
         if len(parts) == 1 and opens_shell(parts[0]):
@@ -111,8 +117,8 @@ def bare(shell):
     return re.sub(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(?<!\S)#[^\n]*", swap, shell, flags=re.S)
 
 
-def opens_shell(words):
-    """Whether a command leaves the reader in another shell, as `sudo -i` does."""
+def after_sudo(words):
+    """A command without the variables and the sudo in front of it, and whether that sudo opens a shell."""
     while words and re.match(r"\w+=", words[0]):
         words = words[1:]
     asks_for_shell = False
@@ -123,6 +129,12 @@ def opens_shell(words):
             asks_for_shell |= bool(re.fullmatch(r"-[a-zA-Z]*[is][a-zA-Z]*|--login|--shell", option))
             if re.fullmatch(r"-[a-zA-Z]*[ugpChDRT]|--user|--group", option):
                 words = words[1:]  # That option's value
+    return words, asks_for_shell
+
+
+def opens_shell(words):
+    """Whether a command leaves the reader in another shell, as `sudo -i` does."""
+    words, asks_for_shell = after_sudo(words)
     if not words:
         return asks_for_shell
     name, rest = words[0], words[1:]
