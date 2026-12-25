@@ -325,9 +325,10 @@ class Machine:
         done = self.run("systemctl list-units --type=service --state=failed,auto-restart --plain --no-legend --no-pager")
         return [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
 
-    def service_log(self, name, lines=20):
-        """The last things a service wrote to the server's own log."""
-        return self.run(f"sudo journalctl -b -u {shlex.quote(name)} -n {lines} --no-pager -o cat").stdout.strip()
+    def service_log(self, name):
+        """What the server's own log says about a service, from the last time it was told to start or reload."""
+        log = self.run(f"sudo journalctl -b -u {shlex.quote(name)} -n 50 --no-pager -o cat").stdout.strip()
+        return log[max(log.rfind(f"\n{doing} {name}") for doing in ("Starting", "Reloading")) + 1:]
 
     def hold_updates(self, timeout=600):
         """Keep the system from looking for updates by itself during a guide.

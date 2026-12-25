@@ -1,11 +1,12 @@
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "runner"))
 
-from machine import MachineError, published_sum, scrub, user_data
+from machine import Machine, MachineError, published_sum, scrub, user_data
 from trial import passed, table
 
 
@@ -35,6 +36,18 @@ class Tests(unittest.TestCase):
     def test_user_data_indents_the_key(self):
         text = user_data("ssh-ed25519 A x\n", "BEGIN\nabc\nEND\n", "ssh-ed25519 B y\n")
         self.assertIn("  ed25519_private: |\n    BEGIN\n    abc\n    END\n  ed25519_public: ssh-ed25519 B y\n", text)
+
+    def test_service_log_leaves_out_what_came_before_the_last_start_or_reload(self):
+        def said(log):
+            machine = SimpleNamespace(run=lambda command: SimpleNamespace(stdout=log + "\n"))
+            return Machine.service_log(machine, "a.service")
+
+        started = "Starting a.service - A...\nold news\nStarted a.service - A.\n"
+        failed = "Reloading a.service - A...\nError: no such word\nReload failed for a.service - A."
+        self.assertEqual(said(started + failed), failed)
+        self.assertEqual(said("old news\n" + started.strip()), started.strip())
+        self.assertEqual(said("Starting the engine\nError: no such word"), "Starting the engine\nError: no such word")
+        self.assertEqual(said(""), "")
 
     def test_table_never_shows_a_failed_run_as_a_pass(self):
         row = {"system": "debian-13", "cloud": "AWS", "download": 1, "login": None, "setup": None, "restart": None,
