@@ -7,10 +7,10 @@ the internet, or use an address that doesn't exist. So `judge` tries the same
 address from two places while the test machine is still up: from outside it, and
 from inside.
 
-    The address doesn't exist                       the guide is broken
-    It can't be reached from outside either         outage
-    Outside it works, inside it doesn't             the guide is broken
-    It works from both, so the trouble has passed   outage
+    The address doesn't exist, or it's the wrong one    the guide is broken
+    It can't be reached from outside either             outage
+    Outside it works, inside it doesn't                 the guide is broken
+    It works from both, so the trouble has passed       outage
 
 A server that answers but refuses to help is an outage by itself. "Not found" is
 never a network failure. A dead link is a broken guide.
@@ -38,7 +38,7 @@ APT_CONNECTION = re.compile(
     r"resolv|connect|connection|timed out|timeout|handshake|certificate|TLS|SSL|"
     r"reading from server|sending|closed|undetermined error|unreachable", re.I
 )
-APT_SERVER = re.compile(r"mirror sync in progress|unexpected size|hash sum mismatch", re.I)
+APT_SERVER = re.compile(r"mirror sync in progress|unexpected size|hash sum mismatch|is expired|is not valid yet", re.I)
 
 URL = re.compile(r"https?://[^\s'\"<>|()\\]+")
 
@@ -50,7 +50,7 @@ class Sign:
     said: str
     urls: list  # The addresses it could be about
     busy: bool = False  # The server itself said it can't help
-    stuck: bool = False  # Nothing was said. The command just never finished
+    proof: bool = False  # It may be about something else, so it only counts if the server is down right now
     step: str | None = None
 
 
@@ -67,7 +67,7 @@ def outside(url):
     try:
         return host != ADDRESS and ipaddress.ip_address(host).is_global
     except ValueError:
-        return "." in host.strip(".") and not host.endswith(".localhost")
+        return "." in host.strip(".") and not host.endswith((".localhost", ".localdomain"))
 
 
 def address_of(host, port, urls):
@@ -88,47 +88,68 @@ def tidy(urls):
     return list(dict.fromkeys(url for url in (u.rstrip(".,;:") for u in urls) if outside(url)))
 
 
-def signs(command, output, stuck=False):
+def apt_sources(output, lines="Err"):
+    """The servers apt says it used. On Debian its last message only names a list of them, as mirror+file:/etc/..."""
+    return re.findall(rf"^\s*(?:{lines}):\d+ (https?://\S+)", output, re.M)
+
+
+def signs(command, output, stuck=False, worked=False):
     """Everything in a command's output that points to the network."""
     found = []
     in_command = tidy(URL.findall(command))
+    # With an address of its own in there too, curl may be talking about that one
+    local = bool(re.search(r"--resolve|--connect-to|\blocalhost\b", command)) or any(
+        not outside(url.rstrip(".,;:")) for url in URL.findall(command)
+    )
 
     def add(said, urls, **more):
         if urls := tidy(urls):
             found.append(Sign(said.strip()[:300], urls, **more))
 
     for line in output.splitlines():
-        if m := re.search(r"curl: \((\d+)\) (.*)", line):
+        if m := re.search(r"\bRelease file for (https?://\S+) is (?:expired|not valid yet)", line):
+            add(line, [m[1]], busy=True)
+        elif worked and "Failed to fetch" not in line:
+            continue  # `apt update` can miss a source and still report success. Anything else that worked is fine
+        elif m := re.search(r"curl: \((\d+)\) (.*)", line):
             code, text = int(m[1]), m[2]
-            if code == 22:
-                answer = re.search(r"error: (\d{3})", text)
-                if answer and is_busy(int(answer[1])):
-                    add(m[0], in_command, busy=True)
+            if answer := re.search(r"returned error: (\d{3})", text):
+                if is_busy(int(answer[1])):
+                    add(m[0], in_command, busy=True, proof=local)
             elif code in CURL_CODES:
                 named = re.search(rf"(?:resolve host:?|connect to|connection to) {HOST}(?:(?: port |:)(\d+))?", text, re.I)
-                add(m[0], [address_of(named[1], named[2], in_command)] if named else in_command)
+                add(m[0], [address_of(named[1], named[2], in_command)] if named else in_command, proof=local)
         elif m := re.search(r"\bFailed to fetch (\S+)\s+(.*)", line):
             url, text = m[1], m[2]
+            urls = [url] if URL.match(url) else apt_sources(output) or apt_sources(output, "Ign|Hit|Get")
             named = re.search(rf"(?:resolving|resolve|connect to|connection to) {HOST}(?::(\d+))?", text, re.I)
             if answer := re.match(r"(\d{3})\b", text):
                 if is_busy(int(answer[1])):
-                    add(m[0], [url], busy=True)
+                    add(m[0], urls, busy=True)
             elif APT_SERVER.search(text):
-                add(m[0], [url], busy=True)
+                add(m[0], urls, busy=True)
             elif APT_CONNECTION.search(text):
-                add(m[0], [address_of(named[1], named[2], [url])] if named else [url])
+                add(m[0], [address_of(named[1], named[2], urls)] if named else urls)
         elif m := re.search(rf"wget: unable to resolve host address {HOST}", line):
             add(m[0], [address_of(m[1], None, in_command)])
         elif m := re.search(rf"Connecting to {HOST} .*failed: .*", line):  # wget's too
-            add(m[0], [address_of(m[1], None, in_command)])
+            if "... connected." not in output:  # Often only IPv6 fails, and the next address works
+                add(m[0], [address_of(m[1], None, in_command)])
         elif m := re.search(r"\bERROR (\d{3}): ", line):
             if is_busy(int(m[1])):
                 add(line, in_command, busy=True)
+        elif "wget" in command and re.search(r"^failed: |Unable to establish SSL connection|cannot verify .* certificate", line):
+            add(line, in_command)
     if stuck:
         # apt shows what it's waiting for on its last line. curl can wait without a word
         last = output.splitlines()[-1] if output else ""
         named = re.findall(rf"Connecting to {HOST}", last)
-        add("It never finished", [address_of(host, None, in_command) for host in named] or in_command, stuck=True)
+        if re.search(r"\d ?[kMG]?B/s", last):  # apt only shows a speed while it's downloading
+            add("The download was too slow", apt_sources(output, "Get")[-1:], busy=True)
+        else:
+            add("It never finished", [address_of(host, None, in_command) for host in named] or in_command, proof=True)
+    elif not worked and not output.strip() and re.search(r"\b(curl|wget)\b", command):
+        add("It failed without a message", in_command, proof=True)
     return found
 
 
@@ -136,7 +157,7 @@ def signs(command, output, stuck=False):
 
 # This runs on GitHub's machine and inside the test machine, so both try in the same way
 PROBE = """
-import socket, sys, urllib.error, urllib.request
+import socket, ssl, sys, urllib.error, urllib.request
 socket.setdefaulttimeout(10)
 try:
     with urllib.request.urlopen(sys.argv[1]) as answer:
@@ -147,16 +168,18 @@ except urllib.error.HTTPError as e:
 except Exception as e:
     reason = getattr(e, "reason", e)
     gone = isinstance(reason, socket.gaierror) and reason.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", None))
+    # 62 and 64: the certificate is for another name or address, so this is some other server
+    gone = gone or isinstance(reason, ssl.SSLCertVerificationError) and reason.verify_code in (62, 64)
     print("no such name" if gone else f"no answer: {type(reason).__name__}: {reason}")
 """
 
-WORKS, DOWN, NO_NAME = "it works", "it can't be reached", "no such address"
+WORKS, DOWN, REFUSED, NO_NAME = "it works", "it can't be reached", "it refuses to help", "no such address"
 
 
 def reading(said):
     """What a probe's one line means."""
     if m := re.match(r"answered (\d+)", said):
-        return DOWN if is_busy(int(m[1])) else WORKS
+        return REFUSED if is_busy(int(m[1])) else WORKS
     return NO_NAME if said.startswith("no such name") else DOWN
 
 
@@ -190,10 +213,11 @@ def judge(found, machine):
         return tried[server]
 
     for sign in found[:10]:  # When everything is down, apt prints many
-        tries = [] if sign.busy else [attempt(url) for url in sign.urls[:3]]
-        # A command that got stuck without a word may be waiting for something else, so that one needs proof
-        outage = sign.busy or any(
-            t["outside"] == DOWN or (t["inside"] == WORKS and not sign.stuck) for t in tries
+        sure = sign.busy and not sign.proof  # The server said so itself
+        tries = [] if sure else [attempt(url) for url in sign.urls[:3]]
+        outage = sure or any(
+            t["outside"] in (DOWN, REFUSED) or t["inside"] == REFUSED or (t["inside"] == WORKS and not sign.proof)
+            for t in tries
         )
         judged.append({"step": sign.step, "said": sign.said, "urls": sign.urls, "tried": tries, "outage": outage})
     return judged

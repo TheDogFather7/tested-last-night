@@ -231,6 +231,15 @@ class RunTests(unittest.TestCase):
         result, tries = fetched(MachineError("gone"), MachineError("still gone"))
         self.assertEqual((result["outcome"], result["outage"]["kind"], tries), ("outage", "download", 2))
 
+    def test_a_guide_that_switches_the_server_off_is_broken(self):
+        closed = Ran("", 1, None, [], "the login closed while this command was running")
+
+        for last_words, outcome in (("| reboot: Power down", "fail"), ("| nothing", "outage")):
+            with mock.patch.object(FakeMachine, "console", lambda self: last_words), \
+                    mock.patch.object(FakeMachine, "running", property(lambda self: False, lambda self, value: None), create=True):
+                result = self.go(session={"mkdir": closed})
+            self.assertEqual(result["outcome"], outcome)
+
     def test_no_login_after_the_restart_is_the_guides_fault(self):
         result = self.go(machine=["restart"])
         self.assertEqual((result["outcome"], result["failure"]["step"]), ("fail", None))

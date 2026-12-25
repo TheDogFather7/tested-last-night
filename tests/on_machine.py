@@ -22,7 +22,8 @@ import run
 from machine import SYSTEMS
 
 PACKAGES = {
-    "debian-13": ["deb.debian.org", "security.debian.org"],
+    # apt asks DNS where Debian's packages really are, so those two names count as well
+    "debian-13": ["deb.debian.org", "security.debian.org", "debian.map.fastly.net", "debian.map.fastlydns.net"],
     "ubuntu-26.04": ["archive.ubuntu.com", "security.ubuntu.com"],
 }
 CADDY = ["dl.cloudsmith.io"]

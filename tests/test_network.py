@@ -12,7 +12,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "runner"))
 
 import network
-from network import DOWN, NO_NAME, WORKS, Sign, judge, signs
+from network import DOWN, NO_NAME, REFUSED, WORKS, Sign, judge, signs
 
 KEY = "curl -fsSL -o /tmp/caddy.key https://dl.cloudsmith.io/public/caddy/stable/gpg.key"
 INDEX = "https://dl.cloudsmith.io/public/caddy/stable/deb/debian/dists/any-version/InRelease"
@@ -61,6 +61,7 @@ class SignTests(unittest.TestCase):
     def test_a_broken_guide_has_no_signs(self):
         for command, output in (
             (KEY, "curl: (22) The requested URL returned error: 404"),
+            (KEY, "curl: (56) The requested URL returned error: 404"),
             (KEY, "curl: (23) Failure writing output to destination"),
             (KEY, "curl: (3) URL rejected: Malformed input to a URL function"),
             ("sudo apt update", f"E: Failed to fetch {INDEX}  404  Not Found [IP: 192.0.2.7 443]"),
@@ -76,8 +77,45 @@ class SignTests(unittest.TestCase):
             with self.subTest(output):
                 self.assertEqual(signs(command, output), [])
 
+    def test_debians_list_of_mirrors(self):
+        # The last message only names a file on the server, so the address comes from the lines above it
+        start = "Err:3 https://deb.debian.org/debian trixie InRelease\n  503  Service Unavailable\n"
+        name = "Error: Failed to fetch mirror+file:/etc/apt/mirrors/debian.list/dists/trixie/InRelease  "
+        for said, busy in (("503  Service Unavailable [IP: 192.0.2.7 443]", True), ("Connection timed out [IP: 192.0.2.7 443]", False)):
+            sign = self.one("sudo apt update", start + name + said)
+            self.assertEqual((sign.urls, sign.busy), (["https://deb.debian.org/debian"], busy))
+
+    def test_an_old_mirror(self):
+        said = f"E: Release file for {INDEX} is expired (invalid since 1d 2h). Updates for this repository will not be applied."
+        self.assertTrue(self.one("sudo apt update", said).busy)
+
+    def test_a_command_that_worked_only_counts_for_what_apt_missed(self):
+        wget = "Connecting to example.com (example.com)|2001:db8::1|:443... failed: Network is unreachable."
+        self.assertEqual(len(signs("wget https://example.com/x", wget)), 1)
+        self.assertEqual(signs("wget https://example.com/x", wget, worked=True), [])
+        self.assertEqual(signs("wget https://example.com/x", wget + "\nConnecting to example.com (example.com)|192.0.2.7|:443... connected.\nERROR 404: Not Found."), [])
+        self.one("sudo apt update", f"W: Failed to fetch {INDEX}  Temporary failure resolving 'dl.cloudsmith.io'", worked=True)
+
+    def test_trouble_with_the_servers_own_page_needs_proof(self):
+        for command in (
+            "curl -fsS -H 'Origin: https://example.com' http://localhost/",
+            "curl -fsS --resolve example.com:443:127.0.0.1 https://example.com/",
+        ):
+            for said in ("curl: (52) Empty reply from server", "curl: (22) The requested URL returned error: 502"):
+                self.assertTrue(self.one(command, said).proof)
+        self.assertFalse(self.one(KEY, "curl: (52) Empty reply from server").proof)
+
+    def test_a_download_that_fails_without_a_word(self):
+        self.assertTrue(self.one("wget -qO /tmp/x https://example.com/x", "").proof)
+        self.assertEqual(signs("wget -qO /tmp/x https://example.com/x", "", worked=True), [])
+
+    def test_a_slow_download(self):
+        output = "Get:1 https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version/main amd64 caddy amd64 2.11 [16.0 MB]\n" \
+                 "12% [1 caddy 2000 kB/16.0 MB 12%]      2048 B/s 1h 55min 3s"
+        self.assertTrue(self.one("sudo apt install caddy", output, stuck=True).busy)
+
     def test_a_command_that_never_finished(self):
-        self.assertTrue(self.one(KEY, "", stuck=True).stuck)
+        self.assertTrue(self.one(KEY, "", stuck=True).proof)
         sign = self.one("sudo apt update", "Hit:1 x\n0% [Connecting to deb.debian.org (192.0.2.7)]", stuck=True)
         self.assertEqual(sign.urls, ["https://deb.debian.org/"])
         self.assertEqual(signs("sudo ufw enable", "Proceed with operation (y|n)?", stuck=True), [])
@@ -98,11 +136,15 @@ class JudgeTests(unittest.TestCase):
         self.assertFalse(self.outage(sign, WORKS, DOWN))
         self.assertFalse(self.outage(sign, WORKS, NO_NAME))
         self.assertTrue(self.outage(sign, WORKS, WORKS))
+        self.assertTrue(self.outage(sign, REFUSED))
+        self.assertTrue(self.outage(sign, WORKS, REFUSED))
 
-    def test_a_stuck_command_needs_proof(self):
-        sign = Sign("x", ["https://example.com/"], stuck=True)
-        self.assertTrue(self.outage(sign, DOWN))
-        self.assertFalse(self.outage(sign, WORKS, WORKS))
+    def test_some_signs_need_proof(self):
+        for busy in (False, True):
+            sign = Sign("x", ["https://example.com/"], proof=True, busy=busy)
+            self.assertTrue(self.outage(sign, DOWN))
+            self.assertFalse(self.outage(sign, WORKS, WORKS))
+            self.assertFalse(self.outage(sign, WORKS, DOWN))
 
     def test_a_refusal_needs_no_second_look(self):
         with mock.patch.object(network, "from_here", side_effect=AssertionError):
@@ -130,7 +172,7 @@ class ProbeTests(unittest.TestCase):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         base = f"http://127.0.0.1:{server.server_port}/"
-        self.assertEqual([network.from_here(base + code) for code in ("200", "404", "503")], [WORKS, WORKS, DOWN])
+        self.assertEqual([network.from_here(base + code) for code in ("200", "404", "503")], [WORKS, WORKS, REFUSED])
         server.shutdown()
         server.server_close()
         self.assertEqual(network.from_here(base + "200"), DOWN)

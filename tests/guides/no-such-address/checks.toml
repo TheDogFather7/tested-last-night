@@ -1,3 +1,8 @@
 [required_steps]
 "debian-13" = ["Install the tools", "Download something"]
 "ubuntu-26.04" = ["Install the tools", "Download something"]
+
+[[check]]
+step = "Download something"
+name = "The page was downloaded"
+run = "test -s /tmp/page"

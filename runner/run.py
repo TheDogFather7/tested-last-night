@@ -374,16 +374,16 @@ def now():
 def network_signs(records, checks):
     """Everything in the record of a run that points to the network.
 
-    It covers commands that worked too. `apt update` can report success when it
-    couldn't reach a source, and then a later step breaks.
+    It covers commands that worked too, but only for what apt says it missed.
+    `apt update` can report success without a source, and then a later step breaks.
     """
     commands = {c.name: c.run for c in checks if c.run}
     found = []
     for step in records.values():
-        said = [(c["command"], c["output"], c["stuck"]) for c in step["commands"]]
-        said += [(commands[c["name"]], c["output"], False) for c in step["checks"] if c["name"] in commands]
-        for command, output, stuck in said:
-            for sign in signs(command, output, stuck):
+        said = [(c["command"], c["output"], c["stuck"], not c["problem"]) for c in step["commands"]]
+        said += [(commands[c["name"]], c["output"], False, c["passed"]) for c in step["checks"] if c["name"] in commands]
+        for command, output, stuck, worked in said:
+            for sign in signs(command, output, stuck, worked):
                 sign.step = step["name"]
                 found.append(sign)
     return found
@@ -418,6 +418,8 @@ def attempt(system, steps, required, checks, image, log):
                 follow(machine, steps, checks, system, records, log)
             except Broken as e:
                 if not machine.running:
+                    if "reboot: Power down" in machine.console():  # Linux's last words after `poweroff`
+                        raise Broken(e.step, "the guide switched the server off", e.output) from e
                     raise MachineError("the machine stopped by itself") from e
                 # This needs the machine, so it can't wait until the machine is gone
                 tried["network"] = judge(network_signs(records, checks), machine)
