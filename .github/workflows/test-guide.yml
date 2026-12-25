@@ -13,7 +13,7 @@ on:
       system:
         description: Which system
         type: choice
-        options: [debian-13]
+        options: [debian-13, ubuntu-26.04]
         default: debian-13
 
 run-name: ${{ inputs.guide }} on ${{ inputs.system }}
