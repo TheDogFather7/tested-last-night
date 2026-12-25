@@ -6,6 +6,7 @@ in a folder of its own, so deleting that folder gets back to blank.
 """
 
 import hashlib
+import http.client
 import ipaddress
 import os
 import re
@@ -76,7 +77,7 @@ def fetch_image(system, folder, timeout=600):
                     f.write(chunk)
                     if time.monotonic() > end:
                         raise MachineError(f"the image download took over {timeout} seconds")
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         raise MachineError(f"image download failed: {e}") from e
     if file_sum(path, spec["hash"]) != wanted:
         path.unlink()
@@ -317,6 +318,23 @@ class Machine:
         except subprocess.TimeoutExpired:
             return "still starting"
         return done.stdout.strip() or "unknown"
+
+    def hold_updates(self, timeout=600):
+        """Keep the system from looking for updates by itself during a guide.
+
+        It does that at a random time, and apt stops if it finds its lock taken. If an
+        update is already going, let it finish.
+        """
+        done = self.run("sudo systemctl stop apt-daily.timer apt-daily-upgrade.timer")
+        if done.returncode:
+            raise MachineError(f"can't hold the system's own updates: {done.stderr.strip()}")
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            states = self.run("systemctl is-active apt-daily.service apt-daily-upgrade.service").stdout.split()
+            if len(states) == 2 and not {"active", "activating", "deactivating"} & set(states):
+                return
+            time.sleep(2)
+        raise MachineError(f"the system's own updates didn't finish within {timeout} seconds")
 
     def restart(self, timeout=300):
         """Restart from the inside, wait for a new boot, and return its id."""

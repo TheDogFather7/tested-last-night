@@ -1,0 +1,3 @@
+[required_steps]
+"debian-13" = ["Install the tools", "Block too much", "Download something"]
+"ubuntu-26.04" = ["Install the tools", "Block too much", "Download something"]

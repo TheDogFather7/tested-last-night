@@ -1,5 +1,7 @@
 # Follows a guide on a blank machine. It only runs when someone starts it by hand.
 # "practice" tests the runner itself, with the small guides in tests/guides.
+# "caddy-blocked" does the Caddy guide with Caddy's download server blocked on purpose,
+# which has to end as an outage. It downloads nothing from that server.
 name: Test a guide
 
 on:
@@ -8,7 +10,7 @@ on:
       guide:
         description: Which guide
         type: choice
-        options: [practice, caddy]
+        options: [practice, caddy, caddy-blocked]
         default: practice
       system:
         description: Which system
@@ -29,11 +31,11 @@ jobs:
   test:
     name: ${{ matrix.guide }} on ${{ inputs.system }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 90
+    timeout-minutes: 170  # A network failure starts the guide over, so this is time for two tries
     strategy:
       fail-fast: false
       matrix:
-        guide: ${{ fromJSON(inputs.guide == 'practice' && '["works","open-port","locked-out","gone-after-restart"]' || format('["{0}"]', inputs.guide)) }}
+        guide: ${{ fromJSON(inputs.guide == 'practice' && '["works","open-port","locked-out","gone-after-restart","cuts-itself-off","no-such-address","blocked","blocked-silently","blocked-once"]' || format('["{0}"]', inputs.guide)) }}
     permissions:
       contents: read
     env:
@@ -57,13 +59,13 @@ jobs:
           sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
 
       - name: Follow the guide
-        if: inputs.guide != 'practice'
-        timeout-minutes: 80
+        if: inputs.guide == 'caddy'
+        timeout-minutes: 160
         run: python3 runner/run.py test "$SYSTEM" "guides/$GUIDE" results
 
       - name: Follow the practice guide
-        if: inputs.guide == 'practice'
-        timeout-minutes: 80
+        if: inputs.guide != 'caddy'
+        timeout-minutes: 160
         run: python3 tests/on_machine.py "$SYSTEM" "$GUIDE" results
 
       # A second look that doesn't rely on the script above. It skips the folders
@@ -80,7 +82,7 @@ jobs:
           exit "$bad"
 
       - name: Add that verdict to the result
-        if: always() && inputs.guide != 'practice'
+        if: always() && inputs.guide == 'caddy'
         env:
           VERDICT: ${{ steps.leftovers.outcome }}
         run: python3 runner/run.py record results "$VERDICT"

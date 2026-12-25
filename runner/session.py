@@ -42,6 +42,7 @@ class Ran:
     exit: int | None = None
     answers: list = field(default_factory=list)
     problem: str | None = None  # What went wrong, or None
+    stuck: bool = False  # It never finished, so the runner gave up on it
 
 
 def plain(text):
@@ -304,8 +305,8 @@ class Session:
         began = last = time.monotonic()
         waiting, answers = list(prompts), []
 
-        def ran(problem=None, exit=None):
-            return Ran(screen.text(), round(time.monotonic() - began, 1), exit, answers, problem)
+        def ran(problem=None, exit=None, stuck=False):
+            return Ran(screen.text(), round(time.monotonic() - began, 1), exit, answers, problem, stuck)
 
         screen.begin()
         # These two codes are how a terminal tells bash that text was pasted, not typed
@@ -338,24 +339,26 @@ class Session:
                 how_long = f"nothing happened for {quiet} seconds" if idle >= quiet else f"it ran for {limit:.0f} seconds"
                 shown = screen.line.strip()
                 if shown:
-                    return ran(f"{how_long}, and it may be waiting for an answer the guide doesn't mention: {plain(shown)}")
-                return ran(f"{how_long}, and it didn't finish")
+                    return ran(f"{how_long}, and it may be waiting for an answer the guide doesn't mention: {plain(shown)}", stuck=True)
+                return ran(f"{how_long}, and it didn't finish", stuck=True)
 
+        # An answer nobody read is left in the terminal, and bash takes it as a command. That can
+        # show up before or after this point
+        unread = "it never read an answer, so bash took that answer as a command"
         status = screen.status
         result = ran(exit=status)
         if screen.phase == "stray":
-            result.problem = "bash ran more than one command here"
+            result.problem = unread if answers else "bash ran more than one command here"
         elif status != 0:
             result.problem = f"it ended with error code {status}"
         elif missing := [p.text for p in waiting if p.always]:
             result.problem = f"the guide says it asks {missing[0]!r}, but it never did"
         else:
-            # An answer nobody read is left in the terminal, and bash takes it as a command
             end = time.monotonic() + (SETTLE if answers else 0)
             while time.monotonic() < end and screen.phase == "done":
                 self.pump(0.1)
             if screen.phase == "stray":
-                result.problem = "it never read an answer, so bash took that answer as a command"
+                result.problem = unread
         return result
 
     def close(self):

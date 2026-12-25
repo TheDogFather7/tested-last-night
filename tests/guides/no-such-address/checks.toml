@@ -1,0 +1,3 @@
+[required_steps]
+"debian-13" = ["Install the tools", "Download something"]
+"ubuntu-26.04" = ["Install the tools", "Download something"]

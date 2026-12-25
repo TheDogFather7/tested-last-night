@@ -12,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "runner"))
 
+import network
 import run
 from guide import Check, load
 from machine import MachineError
@@ -51,6 +52,9 @@ class FakeMachine:
     def login(self, *_):
         return []
 
+    def hold_updates(self):
+        pass
+
     def run(self, command, timeout=60):
         return SimpleNamespace(returncode=0, stdout="debian 13\n", stderr="")
 
@@ -77,6 +81,8 @@ class FakeSession:
     def run(self, command, prompts, limit):
         for part, what in self.broken.items():
             if part in command:
+                if isinstance(what, list):  # One for each time it comes up
+                    what = what.pop(0)
                 if isinstance(what, BaseException):
                     raise what
                 return what
@@ -84,7 +90,7 @@ class FakeSession:
 
 
 class RunTests(unittest.TestCase):
-    def go(self, machine=(), session=None, check=None, reachable=None, guide="works"):
+    def go(self, machine=(), session=None, check=None, reachable=None, guide="works", here=network.WORKS, inside=network.WORKS):
         def fake_check(machine, wanted):
             problem = (check or {}).get(wanted.name)
             if isinstance(problem, Exception):
@@ -96,6 +102,8 @@ class RunTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as printed, \
                 mock.patch.object(run, "Machine", FakeMachine), mock.patch.object(run, "Session", FakeSession), \
                 mock.patch.object(run, "do_check", fake_check), mock.patch.object(run, "leftovers", lambda: []), \
+                mock.patch.object(network, "from_here", lambda url: here), \
+                mock.patch.object(network, "from_inside", lambda machine, url: inside), \
                 mock.patch.object(run, "prove_reachable", mock.Mock(side_effect=reachable)):
             log = run.Log(Path(folder) / "log.txt")
             result = run.test("debian-13", HERE / "guides" / guide, log, image=("image", "abc123"))
@@ -105,7 +113,7 @@ class RunTests(unittest.TestCase):
 
     def test_a_pass_records_everything(self):
         result = self.go()
-        self.assertEqual((result["outcome"], result["failure"], result["error"]), ("pass", None, None))
+        self.assertEqual((result["outcome"], result["failure"], result["outage"], result["first_try"]), ("pass", None, None, None))
         self.assertEqual(result["image"]["checksum"], "abc123")
         self.assertEqual(len(result["version"]["guide.md"]), 64)
         by_name = {s["name"]: s for s in result["steps"]}
@@ -152,12 +160,12 @@ class RunTests(unittest.TestCase):
     def test_a_slow_run_isnt_the_guides_fault(self):
         with mock.patch.object(run, "WHOLE_RUN", 0):
             result = self.go(session={"mkdir": Ran("", 0, None, [], "it ran for 0 seconds, and it didn't finish")})
-        self.assertEqual((result["outcome"], result["failure"]), ("error", None))
+        self.assertEqual((result["outcome"], result["failure"], result["outage"]["kind"]), ("outage", None, "machine"))
 
     def test_a_stopped_run_still_has_a_result(self):
         for stop in (KeyboardInterrupt(), SystemExit(143)):
             result = self.go(session={"mkdir": stop})
-            self.assertEqual((result["outcome"], result["error"]), ("error", run.STOPPED))
+            self.assertEqual((result["outcome"], result["outage"]["kind"], result["first_try"]), ("outage", "stopped", None))
 
     def test_trouble_with_the_test_itself_isnt_the_guides_fault(self):
         for trouble in (
@@ -167,8 +175,61 @@ class RunTests(unittest.TestCase):
         ):
             with self.subTest(trouble):
                 result = self.go(**trouble)
-                self.assertEqual((result["outcome"], result["failure"]), ("error", None))
-                self.assertTrue(result["error"])
+                self.assertEqual((result["outcome"], result["failure"], result["first_try"]), ("outage", None, None))
+                self.assertTrue(result["outage"]["problem"])
+
+    def test_a_network_failure_gets_one_more_try(self):
+        broken = Ran("Error: Failed to fetch https://deb.debian.org/x  503  Service Unavailable", 1, 100, [], "it ended with error code 100")
+        result = self.go(session={"apt install": [broken, Ran("", 1, 0)]})
+        self.assertEqual((result["outcome"], result["network"]), ("pass", []))
+        self.assertEqual(result["first_try"]["outage"]["step"], "Install a firewall")
+        result["second_check"] = "success"
+        self.assertIn("## PASS", run.summary(result))
+        self.assertIn("second try", run.summary(result))
+
+        result = self.go(session={"apt install": [broken, broken]})
+        self.assertEqual((result["outcome"], result["failure"]), ("outage", None))
+        self.assertEqual((result["outage"]["kind"], result["outage"]["step"]), ("download", "Install a firewall"))
+        self.assertIn("503", result["outage"]["problem"])
+        self.assertIn("## OUTAGE", run.summary(result))
+        self.assertIn("Result: OUTAGE", self.printed)
+
+        # The second try decides, even if it breaks in another way
+        wrong = Ran("E: Unable to locate package ufw", 1, 100, [], "it ended with error code 100")
+        self.assertEqual(self.go(session={"apt install": [broken, wrong]})["outcome"], "fail")
+        result = self.go(session={"apt install": [broken, SessionError("gone")]})
+        self.assertEqual((result["outcome"], result["outage"]["kind"]), ("outage", "machine"))
+
+    def test_an_ordinary_failure_gets_no_second_try(self):
+        wrong = Ran("E: Unable to locate package ufw", 1, 100, [], "it ended with error code 100")
+        self.assertIsNone(self.go(session={"apt install": wrong})["first_try"])
+
+    def test_a_source_that_was_missed_earlier_explains_a_later_failure(self):
+        said = "W: Failed to fetch https://deb.debian.org/InRelease  Could not connect to deb.debian.org:443"
+        session = lambda: {"apt update": Ran(said, 1, 0), "apt install": Ran("E: Unable to locate package ufw", 1, 100, [], "code 100")}
+        result = self.go(session=session(), here=network.DOWN)
+        self.assertEqual((result["outcome"], result["outage"]["step"]), ("outage", "Install a firewall"))
+        # The server is fine, so it's the guide that cut the machine off
+        result = self.go(session=session(), inside=network.DOWN)
+        self.assertEqual((result["outcome"], result["first_try"]["outcome"]), ("fail", "fail"))
+        self.assertEqual(result["network"][0]["tried"][0]["inside"], network.DOWN)
+        # A guide that works anyway still passes
+        self.assertEqual(self.go(session={"apt update": Ran(said, 1, 0)}, here=network.DOWN)["outcome"], "pass")
+
+    def test_the_image_gets_one_more_try_too(self):
+        def fetched(*what):
+            with mock.patch.object(run, "fetch_image", mock.Mock(side_effect=what)) as fetch, tempfile.TemporaryDirectory() as folder, \
+                    contextlib.redirect_stdout(io.StringIO()), mock.patch.object(run, "attempt", mock.Mock(return_value={
+                        "outcome": "pass", "failure": None, "outage": None, "network": [], "steps": []})):
+                log = run.Log(Path(folder) / "log.txt")
+                result = run.test("debian-13", HERE / "guides" / "works", log)
+                log.close()
+                return result, fetch.call_count
+
+        result, tries = fetched(MachineError("gone"), ("image", "abc123"))
+        self.assertEqual((result["outcome"], tries), ("pass", 2))
+        result, tries = fetched(MachineError("gone"), MachineError("still gone"))
+        self.assertEqual((result["outcome"], result["outage"]["kind"], tries), ("outage", "download", 2))
 
     def test_no_login_after_the_restart_is_the_guides_fault(self):
         result = self.go(machine=["restart"])
@@ -179,7 +240,7 @@ class RunTests(unittest.TestCase):
             (Path(folder) / "guide.md").write_text("# Nothing\n")
             (Path(folder) / "checks.toml").write_text("")
             result = self.go(machine=["start"], guide=folder)
-        self.assertIn("format", result["error"])
+        self.assertIn("format", result["outage"]["problem"])
 
     def test_a_pass_needs_the_whole_record(self):
         folder = HERE / "guides" / "works"
@@ -226,6 +287,7 @@ class RunTests(unittest.TestCase):
         result["second_check"] = "success"
         self.assertTrue(run.passed(result))
         self.assertIn("## PASS", run.summary(result))
+        self.assertNotIn("second try", run.summary(result))
         failed = self.go(session={"apt install": Ran("```\nE: broken", 1, 100, [], "it ended with error code 100")})
         failed["second_check"] = "success"
         self.assertIn("## FAIL", run.summary(failed))

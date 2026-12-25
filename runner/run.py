@@ -10,11 +10,13 @@ result and deletes the machine. It writes `result.json` and `log.txt`.
 for GitHub's page about the run.
 A run without that verdict never counts as a pass.
 
-Every run ends in one of three ways:
+If a guide breaks and it looks like a network failure, `test` starts over once,
+on a new blank machine. Every run ends in one of three ways:
 
     pass     every step and every check worked
     fail     the guide broke, and `failure` says where
-    error    the run itself broke, so it says nothing about the guide
+    outage   something else broke, such as a download server, the test machine or
+             the runner itself. `outage` says what. It says nothing about the guide
 """
 
 import hashlib
@@ -37,6 +39,7 @@ from urllib.parse import urlsplit
 
 from guide import TITLES, load
 from machine import ADDRESS, SYSTEMS, Machine, MachineError, fetch_image, harmless, leftovers, scrub
+from network import judge, signs
 from session import LIMIT, Session, SessionError
 
 WHOLE_RUN = 45 * 60  # Seconds for every step together
@@ -308,6 +311,7 @@ def follow(machine, steps, checks, system, records, log):
                     record["commands"].append({
                         "command": command.text, "line": command.line, "exit": ran.exit, "seconds": ran.seconds,
                         "answers": ran.answers, "output": ran.output, "problem": ran.problem,
+                        "stuck": ran.stuck,
                     })
                     log.show(ran.output)
                     if time.monotonic() >= end:  # Slowness all along, so this command isn't to blame
@@ -367,75 +371,149 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def network_signs(records, checks):
+    """Everything in the record of a run that points to the network.
+
+    It covers commands that worked too. `apt update` can report success when it
+    couldn't reach a source, and then a later step breaks.
+    """
+    commands = {c.name: c.run for c in checks if c.run}
+    found = []
+    for step in records.values():
+        said = [(c["command"], c["output"], c["stuck"]) for c in step["commands"]]
+        said += [(commands[c["name"]], c["output"], False) for c in step["checks"] if c["name"] in commands]
+        for command, output, stuck in said:
+            for sign in signs(command, output, stuck):
+                sign.step = step["name"]
+                found.append(sign)
+    return found
+
+
+def outage(kind, problem, step=None, output=""):
+    """`kind` is download, machine, runner or stopped."""
+    return {"kind": kind, "problem": problem, "step": step, "output": output}
+
+
+def attempt(system, steps, required, checks, image, log):
+    """Follow the guide once, on a blank machine of its own. Always returns what happened, whatever goes wrong."""
+    tried = {"outcome": "outage", "failure": None, "outage": None, "network": [], "steps": []}
+    records, machine = {}, None
+    for step in steps:
+        status = "not run" if system in step.systems else "other system"
+        records[step.name] = {"name": step.name, "status": status, "commands": [], "checks": []}
+    tried["steps"] = list(records.values())
+    try:
+        machine = Machine(image, ports=ports_to_forward(checks))
+        with machine:
+            try:
+                machine.wait_for_login()
+                machine.wait_for_setup()
+                log.say(f"The machine is up. Services: {machine.wait_for_services()}")
+                found = machine.run('. /etc/os-release; echo "$ID $VERSION_ID"').stdout.strip()
+                if found != " ".join(SYSTEMS[system]["os"]):
+                    raise MachineError(f"wrong system: {found}")
+                machine.hold_updates()
+                for port in sorted({c.blocked_port for c in checks if c.blocked_port}):
+                    prove_reachable(machine, port)
+                follow(machine, steps, checks, system, records, log)
+            except Broken as e:
+                if not machine.running:
+                    raise MachineError("the machine stopped by itself") from e
+                # This needs the machine, so it can't wait until the machine is gone
+                tried["network"] = judge(network_signs(records, checks), machine)
+                raise
+            except Exception:
+                log.say(machine.console())
+                raise
+        if missing := unproven(records, steps, checks, required, system):
+            raise RuntimeError("the run looked fine, but its record doesn't show it: " + "; ".join(missing))
+        tried["outcome"] = "pass"
+    except Broken as e:
+        down = next((sign for sign in tried["network"] if sign["outage"]), None)
+        if down:
+            tried["outage"] = outage("download", down["said"], down["step"], e.output)
+        else:
+            tried["outcome"] = "fail"
+            tried["failure"] = {
+                "step": e.step, "check": e.check, "problem": e.message, "output": e.output,
+                "steps_not_run": sum(r["status"] == "not run" for r in records.values()),
+            }
+    except (MachineError, OSError, subprocess.SubprocessError) as e:
+        tried["outage"] = outage("machine", f"{type(e).__name__}: {e}")
+    except (KeyboardInterrupt, SystemExit):
+        tried["outage"] = outage("stopped", STOPPED)
+    except Exception as e:  # A fault in the runner itself
+        log.show(traceback.format_exc())
+        tried["outage"] = outage("runner", f"the runner crashed: {type(e).__name__}: {e}")
+
+    left = leftovers()
+    if left or (machine and not machine.gone):
+        tried["outcome"], tried["failure"] = "outage", None
+        tried["outage"] = outage("machine", "something was left behind: " + ("; ".join(left) or "the machine"))
+    return tried
+
+
+def say_what_happened(tried, log):
+    log.say(f"\nResult: {tried['outcome'].upper()}")
+    if tried["failure"]:
+        log.say(f"  Broke at: {tried['failure']['step'] or 'the restart'}")
+        log.say(f"  {tried['failure']['problem']}")
+    if tried["outage"]:
+        log.say(f"  Kind: {tried['outage']['kind']}")
+        log.say(f"  {tried['outage']['problem']}")
+    for sign in tried["network"]:
+        log.say(f"  Network: {sign['said']}")
+        for t in sign["tried"]:
+            log.say(f"    {t['url']} from outside: {t['outside']}" + (f". From the test machine: {t['inside']}" if t["inside"] else ""))
+
+
+def fetch(system, folder, log):
+    """Download the system's image. If that fails, try it once more."""
+    try:
+        return fetch_image(system, folder)
+    except MachineError as e:
+        log.say(f"{e}. Trying the image once more")
+        return fetch_image(system, folder)
+
+
 def test(system, folder, log, image=None):
     """Test one guide on one system. Always returns a result, whatever goes wrong."""
     result = {
-        "guide": Path(folder).name, "title": None, "system": system, "outcome": "error", "failure": None, "error": None,
-        "started": now(), "finished": None, "version": None, "image": None, "steps": [], "second_check": None,
+        "guide": Path(folder).name, "title": None, "system": system, "outcome": "outage", "failure": None, "outage": None,
+        "network": [], "steps": [], "first_try": None, "started": now(), "finished": None, "version": None, "image": None,
+        "second_check": None,
     }
-    records, steps, machine = {}, [], None
+    kind = "runner"  # What to call it if something goes wrong outside a try
     try:
         result["version"] = fingerprint(folder)
         title, steps, required, checks, problems = load(folder)
         if problems:
             raise MachineError("the guide's format is wrong: " + "; ".join(problems))
         result["title"] = title
-        for step in steps:
-            status = "not run" if system in step.systems else "other system"
-            records[step.name] = {"name": step.name, "status": status, "commands": [], "checks": []}
-        result["steps"] = list(records.values())
         log.say(f"{title}, on a blank {TITLES[system]} machine")
-
         with tempfile.TemporaryDirectory(prefix="images-") as images:
-            path, checksum = image or fetch_image(system, images)
+            kind = "download"
+            path, checksum = image or fetch(system, images, log)
+            kind = "runner"
             result["image"] = {"name": SYSTEMS[system]["image"], "checksum": checksum}
-            machine = Machine(path, ports=ports_to_forward(checks))
-            with machine:
-                try:
-                    machine.wait_for_login()
-                    machine.wait_for_setup()
-                    log.say(f"The machine is up. Services: {machine.wait_for_services()}")
-                    found = machine.run('. /etc/os-release; echo "$ID $VERSION_ID"').stdout.strip()
-                    if found != " ".join(SYSTEMS[system]["os"]):
-                        raise MachineError(f"wrong system: {found}")
-                    for port in sorted({c.blocked_port for c in checks if c.blocked_port}):
-                        prove_reachable(machine, port)
-                    follow(machine, steps, checks, system, records, log)
-                except Broken as e:
-                    if not machine.running:
-                        raise MachineError("the machine stopped by itself") from e
-                    raise
-                except Exception:
-                    log.say(machine.console())
-                    raise
-        if missing := unproven(records, steps, checks, required, system):
-            raise MachineError("the run looked fine, but its record doesn't show it: " + "; ".join(missing))
-        result["outcome"] = "pass"
-    except Broken as e:
-        result["outcome"] = "fail"
-        result["failure"] = {
-            "step": e.step, "check": e.check, "problem": e.message, "output": e.output,
-            "steps_not_run": sum(r["status"] == "not run" for r in records.values()),
-        }
-    except (MachineError, OSError, subprocess.SubprocessError) as e:
-        result["error"] = f"{type(e).__name__}: {e}"
+            tried = attempt(system, steps, required, checks, path, log)
+            say_what_happened(tried, log)
+            if tried["network"] and tried["outcome"] != "pass" and (tried["failure"] or tried["outage"]["kind"] == "download"):
+                log.say("\nThat looks like a network failure, so start over once on a new blank machine\n")
+                result["first_try"] = tried
+                tried = attempt(system, steps, required, checks, path, log)
+                say_what_happened(tried, log)
+        result.update(tried)
     except (KeyboardInterrupt, SystemExit):
-        result["error"] = STOPPED
-    except Exception as e:  # A fault in the runner itself
-        log.show(traceback.format_exc())
-        result["error"] = f"the runner crashed: {type(e).__name__}: {e}"
-
-    left = leftovers()
-    if left or (machine and not machine.gone):
-        result["outcome"] = "error"
-        result["error"] = "something was left behind: " + ("; ".join(left) or "the machine")
+        result["outcome"], result["outage"] = "outage", outage("stopped", STOPPED)
+    except Exception as e:
+        if not isinstance(e, MachineError):
+            kind = "runner"
+            log.show(traceback.format_exc())
+        result["outcome"], result["outage"] = "outage", outage(kind, f"{type(e).__name__}: {e}")
+    if result["outage"] and not result["steps"]:  # It never got as far as a try
+        log.say(f"\nResult: OUTAGE\n  {result['outage']['problem']}")
     result["finished"] = now()
-    log.say(f"\nResult: {result['outcome'].upper()}")
-    if result["failure"]:
-        log.say(f"  Broke at: {result['failure']['step'] or 'the restart'}")
-        log.say(f"  {result['failure']['problem']}")
-    if result["error"]:
-        log.say(f"  {result['error']}")
     return scrubbed(result)
 
 
@@ -458,8 +536,10 @@ def summary(result):
         verdict = "PASS"
     elif result["outcome"] == "fail":
         verdict = "FAIL"
+    elif result["outcome"] == "pass":
+        verdict = "NO RESULT"  # The leftovers check didn't agree
     else:
-        verdict = "NO RESULT"
+        verdict = "OUTAGE"
     lines = [f"## {verdict}: {result['title'] or result['guide']} on {TITLES[result['system']]}", ""]
     lines += ["| Step | Result | Commands | Checks passed |", "|---|---|---|---|"]
     for step in result["steps"]:
@@ -472,8 +552,16 @@ def summary(result):
             where += f", at the check \"{failure['check']}\""
         lines += ["", f"It broke at {where}. {failure['steps_not_run']} steps after it didn't run.", ""]
         lines += [fenced("\n".join([failure["problem"], *failure["output"].splitlines()[-30:]]))]
-    if result["error"]:
-        lines += ["", "The run itself broke, so this says nothing about the guide.", "", fenced(result["error"])]
+    if out := result["outage"]:
+        what = {
+            "download": "A download server couldn't be reached", "machine": "The test machine broke",
+            "runner": "The runner broke", "stopped": "The run was stopped",
+        }[out["kind"]]
+        where = f' at the step "{out["step"]}"' if out["step"] else ""
+        lines += ["", f"{what}{where}. That says nothing about the guide.", "", fenced(out["problem"])]
+    if first := result["first_try"]:
+        said = next(sign["said"] for sign in first["network"])
+        lines += ["", "This was the second try, on a new blank machine. The first one hit a network failure:", "", fenced(said)]
     if result["second_check"] != "success":
         lines += ["", f"The separate leftovers check said: {result['second_check']}"]
     if result["image"]:
