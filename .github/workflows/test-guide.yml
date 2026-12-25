@@ -1,5 +1,7 @@
 # Follows a guide on a blank machine. It only runs when someone starts it by hand.
 # "practice" tests the runner itself, with the small guides in tests/guides.
+# "faults" breaks one of those in five ways, from tests/faults.py, and tests what the report says.
+# It also runs that guide without a fault.
 # "caddy-blocked" does the Caddy guide with Caddy's download server blocked on purpose,
 # which has to end as an outage. It downloads nothing from that server.
 name: Test a guide
@@ -10,7 +12,7 @@ on:
       guide:
         description: Which guide
         type: choice
-        options: [practice, caddy, caddy-blocked]
+        options: [practice, faults, caddy, caddy-blocked]
         default: practice
       system:
         description: Which system
@@ -35,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        guide: ${{ fromJSON(inputs.guide == 'practice' && '["works","open-port","locked-out","gone-after-restart","cuts-itself-off","no-such-address","blocked","blocked-silently","blocked-once"]' || format('["{0}"]', inputs.guide)) }}
+        guide: ${{ fromJSON(inputs.guide == 'practice' && '["works","open-port","locked-out","gone-after-restart","cuts-itself-off","no-such-address","blocked","blocked-silently","blocked-once"]' || inputs.guide == 'faults' && '["web-server","renamed-package","dead-link","changed-prompt","changed-config","missing-step"]' || format('["{0}"]', inputs.guide)) }}
     permissions:
       contents: read
     env:

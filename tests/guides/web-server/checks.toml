@@ -1,0 +1,47 @@
+# The practice guide that gets broken on purpose. The faults are in tests/faults.py.
+
+# "Let visitors in" isn't listed, because one of the faults is a guide that doesn't have it
+[required_steps]
+"debian-13" = ["Install Caddy", "Install the tools", "Get a file to share", "Make a page", "Tell Caddy to serve it", "Turn on the firewall"]
+"ubuntu-26.04" = ["Install Caddy", "Install the tools", "Get a file to share", "Make a page", "Tell Caddy to serve it", "Turn on the firewall"]
+
+[[check]]
+step = "Tell Caddy to serve it"
+name = "The page loads on the server"
+run = "curl -fsS http://localhost/"
+shows = "<h1>Hello from my server</h1>"
+
+[[check]]
+step = "Turn on the firewall"
+name = "You can still log in"
+run = "true"
+
+[[check]]
+step = "Turn on the firewall"
+name = "The page loads from outside"
+visit = "http://server/"
+shows = "<h1>Hello from my server</h1>"
+
+[[check]]
+step = "Turn on the firewall"
+name = "The file loads from outside"
+visit = "http://server/release-notes.txt"
+shows = "Release Notes for Debian"
+
+[[check]]
+step = "Turn on the firewall"
+name = "Other ports are blocked"
+blocked_port = 8080
+
+[[check]]
+step = "Tell Caddy to serve it"
+name = "The page is back after a restart"
+visit = "http://server/"
+shows = "<h1>Hello from my server</h1>"
+after_restart = true
+
+[[check]]
+step = "Turn on the firewall"
+name = "Other ports are still blocked after a restart"
+blocked_port = 8080
+after_restart = true
