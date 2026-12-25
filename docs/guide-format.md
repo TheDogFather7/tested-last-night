@@ -62,6 +62,7 @@ Hello, world!
 
 - A `bash` block gets run. A `text` block is only shown. No other kind is allowed in a step, so a typo can't make the runner skip a command.
 - Each block holds one command. A failure then points at the command that caused it. Join commands with `&&` if they belong together, but not with `;`, `||` or `&`, which can hide a failure. A command can take up several lines if they end in `\`, `&&` or `|`, or if it writes a file with `<<'EOF'`.
+- Write download addresses out in full, not in a variable. The runner uses them to tell a server that's down from a broken guide.
 - Commands are indented with spaces. Pasted into a terminal, a tab can trigger autocomplete.
 - No command that opens another shell, such as `sudo -i`, `su - postgres`, `newgrp docker` or `exec bash`. The runner can't follow the guide in there.
 - Avoid pipes, because only the last command in one decides if the line worked. A download can't go into a pipe at all. When `curl` fails in `curl ... | sudo tee ...`, a dead link goes unnoticed, so save it to a file first.
