@@ -30,9 +30,12 @@ class FaultTests(unittest.TestCase):
             with self.subTest(name), tempfile.TemporaryDirectory() as folder:
                 copy = plant(name, folder)
                 self.assertEqual(copy.name, "web-server")
-                text = (copy / "guide.md").read_text(encoding="utf-8").lower()
-                for word in ("fault", "broken", "on purpose", name):
+                self.assertEqual(sorted(path.name for path in copy.iterdir()), ["checks.toml", "guide.md"])
+                text = "".join(path.read_text(encoding="utf-8").lower() for path in copy.iterdir())
+                for word in ("fault", "broken", "on purpose", "missing", name):
                     self.assertNotIn(word, text)
+                if name == "missing-step":
+                    self.assertNotIn("let visitors in", text)
 
 
 if __name__ == "__main__":

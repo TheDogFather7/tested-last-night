@@ -1,6 +1,3 @@
-# The practice guide that gets broken on purpose. The faults are in tests/faults.py.
-
-# "Let visitors in" isn't listed, because one of the faults is a guide that doesn't have it
 [required_steps]
 "debian-13" = ["Install Caddy", "Install the tools", "Get a file to share", "Make a page", "Tell Caddy to serve it", "Turn on the firewall"]
 "ubuntu-26.04" = ["Install Caddy", "Install the tools", "Get a file to share", "Make a page", "Tell Caddy to serve it", "Turn on the firewall"]

@@ -1,8 +1,7 @@
 """Five ways a guide breaks when the world around it changes.
 
-Each one is a small change to the practice guide in tests/guides/web-server, which works. All of them really
-happened to guides on the web, except the missing step. `plant` writes a copy of the guide with one of them in it.
-The copy looks like any other guide and nothing in it says what's wrong, so the repairer can be tested on it too.
+Each one is a small change to the practice guide in tests/guides/web-server, which works. `plant` writes a copy of
+that guide with one of them in it. Nothing in the copy says what's wrong, so the repairer can be tested on it too.
 """
 
 from dataclasses import dataclass
@@ -44,7 +43,8 @@ FAULTS = {
         "encode gzip", "gzip", "Tell Caddy to serve it",
         ("$ sudo systemctl reload caddy", "/etc/caddy/Caddyfile:3: unrecognized directive: gzip"),
     ),
-    # Nothing goes wrong until the firewall is on, one step later
+    # Nothing goes wrong until the firewall is on, one step later. The guide's checks.toml doesn't list this step as
+    # required, or the format checker would find the fault before a run does
     "missing-step": Fault(
         "### Let visitors in\n\nAllow web traffic through the firewall:\n\n```bash\nsudo ufw allow 80/tcp\n```\n\n", "",
         "Turn on the firewall",
