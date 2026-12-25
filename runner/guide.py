@@ -96,10 +96,12 @@ def command_problem(text):
         if any(set(part[:3]) & {"curl", "wget"} for part in parts[:-1]):
             return "a pipe hides a failed download. Save it to a file, then use the file"
         for words in (after_sudo(part)[0] for part in parts):
-            if words[:1] == ["curl"] and not curl_has(words, "f", "fail(-with-body)?"):
+            if words[:1] != ["curl"]:
+                continue
+            if not curl_has(words, "f", "fail(-with-body)?"):
                 return "curl needs -f. Without it, a dead link saves an error page and a later step gets the blame"
-            if words[:1] == ["curl"] and curl_has(words, "[oO]", "output|remote-name") and not curl_has(words, "L", "location"):
-                return "curl needs -L to save a file. Without it, a link that has moved saves an empty one"
+            if "localhost" not in text and not curl_has(words, "L", "location(-trusted)?"):
+                return "curl needs -L. Without it, a link that has moved saves an empty file and a later step gets the blame"
         if "<<" in line.replace("<<<", "") and any(set(part) & {"bash", "sh", "psql"} for part in parts):
             return "lines passed to another program can fail unnoticed. Use a block for each command"
         if len(parts) == 1 and opens_shell(parts[0]):
