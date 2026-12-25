@@ -23,9 +23,6 @@ TITLES = {"debian-13": "Debian 13", "ubuntu-26.04": "Ubuntu 26.04"}
 
 NOT_TESTED = "(not tested)"
 
-# The options that make curl fail when a page is gone
-FAILS = re.compile(r"-[a-zA-Z]*f[a-zA-Z]*|--fail(-with-body)?")
-
 
 @dataclass
 class Prompt:
@@ -99,8 +96,10 @@ def command_problem(text):
         if any(set(part[:3]) & {"curl", "wget"} for part in parts[:-1]):
             return "a pipe hides a failed download. Save it to a file, then use the file"
         for words in (after_sudo(part)[0] for part in parts):
-            if words[:1] == ["curl"] and not any(FAILS.fullmatch(word) for word in words):
+            if words[:1] == ["curl"] and not curl_has(words, "f", "fail(-with-body)?"):
                 return "curl needs -f. Without it, a dead link saves an error page and a later step gets the blame"
+            if words[:1] == ["curl"] and curl_has(words, "[oO]", "output|remote-name") and not curl_has(words, "L", "location"):
+                return "curl needs -L to save a file. Without it, a link that has moved saves an empty one"
         if "<<" in line.replace("<<<", "") and any(set(part) & {"bash", "sh", "psql"} for part in parts):
             return "lines passed to another program can fail unnoticed. Use a block for each command"
         if len(parts) == 1 and opens_shell(parts[0]):
@@ -115,6 +114,11 @@ def bare(shell):
         return " " if m[0] == "\\\n" else "" if m[0].startswith("#") else "x"
 
     return re.sub(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|(?<!\S)#[^\n]*", swap, shell, flags=re.S)
+
+
+def curl_has(words, letter, name):
+    """Whether curl got an option, by its letter or its name. After some letters, the rest is a value, as in `-ofile`."""
+    return any(re.fullmatch(rf"-[^-AbcCdDeEFhHKmoPQrtTuUwxXyYz]*{letter}.*|--({name})", word) for word in words)
 
 
 def after_sudo(words):
@@ -168,7 +172,7 @@ def read_guide(text):
                     if message := command_problem(body):
                         problem(message, fence["line"])
                     if message != "this block has no command in it":
-                        command = Command(body, fence["line"])
+                        command = Command(body, fence["line"] + 1)
                         step.commands.append(command)
                 fence = None
             else:

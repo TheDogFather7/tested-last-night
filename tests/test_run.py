@@ -136,8 +136,13 @@ class RunTests(unittest.TestCase):
         for text in (self.printed, json.dumps(result)):
             self.assertNotIn("203.0.113.9", text)
         self.go(session={"mkdir": SessionError("broken\n  ::error::x ##[error]x")})
-        for printed in (self.printed, run.harmless("::a\n  ::b\n\n::c")):
+        # GitHub starts a new line at a bare \r too, and so does splitlines()
+        for printed in (self.printed, run.harmless("::a\n  ::b\n\n::c\r::d")):
             self.assertFalse([line for line in printed.splitlines() if line.lstrip().startswith("::") or "##[" in line])
+        with mock.patch.object(FakeMachine, "failed", [[], ["wg@203.0.113.9.service"]]):
+            result = self.go(session={"mkdir": Ran("x" * 490 + " 203.0.113.9", 1, 1, [], "it ended with error code 1")})
+        for text in (self.printed, json.dumps(result), run.summary(result)):
+            self.assertNotIn("203.0", text)
 
     def test_a_failed_command_names_its_step(self):
         result = self.go(session={"apt install": Ran("E: no such package", 1, 100, [], "it ended with error code 100")})
@@ -148,7 +153,7 @@ class RunTests(unittest.TestCase):
 
     def test_a_failed_command_is_in_the_report(self):
         result = self.go(session={"apt install": Ran("E: no such package", 1, 100, [], "it ended with error code 100")})
-        line = (HERE / "guides" / "works" / "guide.md").read_text().splitlines()[result["failure"]["line"]]
+        line = (HERE / "guides" / "works" / "guide.md").read_text().splitlines()[result["failure"]["line"] - 1]
         self.assertEqual((line, result["failure"]["command"]), ("sudo apt install ufw cowsay",) * 2)
         page, log = run.summary(result), self.printed.split("Result: FAIL")[1]
         for sentence in (
@@ -171,9 +176,10 @@ class RunTests(unittest.TestCase):
         self.assertIn('at the check "The page is back after a restart" after the restart.', self.printed)
 
     def test_every_check_that_failed_is_in_the_report(self):
-        result = self.go(check={"You can still log in": "no", "Other ports are blocked": "no"})
-        self.assertEqual((result["failure"]["check"], result["failure"]["also_failed"]), ("You can still log in", ["Other ports are blocked"]))
-        self.assertIn('The check "Other ports are blocked" failed too.', self.printed)
+        result = self.go(check={"You can still log in": "no", "Other ports are blocked": "it can be reached"})
+        self.assertEqual(result["failure"]["check"], "You can still log in")
+        self.assertEqual(result["failure"]["also_failed"], [{"check": "Other ports are blocked", "problem": "it can be reached"}])
+        self.assertIn('The check "Other ports are blocked" failed too: it can be reached.', self.printed)
 
     def test_a_service_says_why_it_failed(self):
         said = 'Job for caddy.service failed.\nSee "systemctl status caddy.service" and "journalctl -xeu caddy.service" for details.'
@@ -204,6 +210,18 @@ class RunTests(unittest.TestCase):
         self.assertIn("E: the reason", report)
         self.assertIn("lines left out here", report)
         self.assertLess(len(report), 3000)
+
+    def test_the_log_has_what_the_report_leaves_out(self):
+        long = "\n".join(f"line {n}." for n in range(100))
+        failed = Ran("Job for a.service failed.", 1, 1, [], "it ended with error code 1")
+        with mock.patch.object(FakeMachine, "service_log", lambda self, name: long):
+            report = run.summary(self.go(session={"mkdir": failed}))
+        self.assertNotIn("line 50.", report)
+        self.assertIn("line 50.", self.printed)
+        with mock.patch.object(FakeMachine, "console", lambda self: long):
+            report = run.summary(self.go(machine=["restart"]))
+        self.assertNotIn("line 50.", report)
+        self.assertIn("line 50.", self.printed)
 
     def test_a_blocked_port_check_blames_the_guide_once_it_has_run(self):
         def outcome(start=None, inside=(True, True), outside=b""):
@@ -400,7 +418,9 @@ class VisitTests(unittest.TestCase):
     def test_a_page_that_doesnt_load_is_tried_on_the_server_too(self):
         self.assertIn("The server itself can open it", self.visit(b"", inside="answered 200\n"))
         self.assertIn("The server itself can't open it either", self.visit(b""))
-        self.assertNotIn("itself", self.visit(b"", login=255))  # Nobody could ask
+        self.assertIn("The server itself gets 502, not a page", self.visit(b"", inside="answered 502\n"))
+        for code in (127, 255):  # Nobody could ask
+            self.assertNotIn("itself", self.visit(b"", login=code))
 
 
 if __name__ == "__main__":

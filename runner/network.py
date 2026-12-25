@@ -24,7 +24,7 @@ import sys
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from machine import ADDRESS
+from machine import ADDRESS, scrub
 
 # Answers that mean the server won't help right now. Caddy's download server gave 402 when its quota
 # ran out in October 2026, and 403 to addresses it had blocked for heavy use. GitHub's machines share theirs
@@ -104,7 +104,7 @@ def signs(command, output, stuck=False, worked=False):
 
     def add(said, urls, **more):
         if urls := tidy(urls):
-            found.append(Sign(said.strip()[:300], urls, **more))
+            found.append(Sign(scrub(said.strip())[:300], urls, **more))
 
     for line in output.splitlines():
         if m := re.search(r"\bRelease file for (https?://\S+) is (?:expired|not valid yet)", line):

@@ -90,7 +90,7 @@ def scrubbed(value):
     if isinstance(value, str):
         return scrub(value)
     if isinstance(value, dict):
-        return {key: scrubbed(item) for key, item in value.items()}
+        return {scrub(key): scrubbed(item) for key, item in value.items()}
     if isinstance(value, list):
         return [scrubbed(item) for item in value]
     return value
@@ -151,7 +151,7 @@ class Listener:
         except subprocess.TimeoutExpired:
             self.process.kill()
             said += self.process.communicate()[0]
-        said = said.decode(errors="replace").strip()[-300:]
+        said = scrub(said.decode(errors="replace").strip())[-300:]
         if self.process.returncode == 255:  # SSH's own code
             raise NoListener(f"the login failed: {said}")
         raise NoListener(f"can't start a program on port {self.port} to test it with: {said}")
@@ -228,9 +228,12 @@ def opens_inside(machine, url):
         done = machine.run(f"python3 -c {shlex.quote(PROBE)} {shlex.quote(url)}", timeout=30)
     except subprocess.TimeoutExpired:
         return ""
-    if done.returncode == 255:  # SSH's own code, so there was no way to try
+    if done.returncode:  # The login failed, or there's no Python. Either way, nobody could try
         return ""
-    return ". The server itself can open it" if done.stdout.startswith("answered") else ". The server itself can't open it either"
+    answer = re.match(r"answered (\d+)", done.stdout)
+    if not answer:
+        return ". The server itself can't open it either"
+    return ". The server itself can open it" if answer[1] == "200" else f". The server itself gets {answer[1]}, not a page"
 
 
 def check_visit(machine, check):
@@ -359,7 +362,9 @@ def follow(machine, steps, checks, system, records, log):
         except MachineError as e:
             if not machine.running:
                 raise
-            raise Broken(None, f"after the restart, {e}", machine.console()) from e
+            console = machine.console()
+            log.show(console)
+            raise Broken(None, f"after the restart, {e}", console) from e
         log.say(f"  Back up. Services: {machine.wait_for_services()}")
         for step, those in later:
             run_checks(machine, those, step, records[step.name], log)
@@ -434,7 +439,9 @@ def report_on(broken, records, logs):
         "step": broken.step, "check": check.get("name"), "after_restart": check.get("after_restart", broken.step is None),
         "command": command.text if command else check.get("command"), "line": command.line if command else None,
         "problem": broken.message, "output": broken.output, "service_logs": logs,
-        "also_failed": [c["name"] for c in checks if not c["passed"] and c["name"] != check.get("name")],
+        "also_failed": [
+            {"check": c["name"], "problem": c["problem"]} for c in checks if not c["passed"] and c["name"] != check.get("name")
+        ],
         "steps_not_run": sum(r["status"] == "not run" for r in records.values()),
     }
 
@@ -475,6 +482,9 @@ def attempt(system, steps, required, checks, image, log):
                     raise MachineError("the machine stopped by itself") from e
                 # These need the machine, so they can't wait until it's gone
                 logs = service_logs(machine, e.output, failed_before)
+                for name, text in logs.items():
+                    log.say(f"\nThe server's own log about {name}:")
+                    log.show(text)
                 tried["network"] = judge(network_signs(records, checks), machine)
                 raise
             except Exception:
@@ -517,7 +527,7 @@ def explain(failure):
         (problem[:1].upper() + problem[1:] + ".", failure["output"]),
     ]
     said += [(f"The server's own log about {name}:", text) for name, text in failure["service_logs"].items()]
-    said += [(f'The check "{name}" failed too.', "") for name in failure["also_failed"]]
+    said += [(f"The check \"{other['check']}\" failed too: {other['problem']}.", "") for other in failure["also_failed"]]
     if left:
         said.append((f"{left} step{'s' if left > 1 else ''} after it didn't run.", ""))
     return [(sentence, excerpt(text)) for sentence, text in said]
@@ -525,7 +535,8 @@ def explain(failure):
 
 def excerpt(text, first=5, last=30):
     """The start and the end of a long text. What went wrong is mostly near the end, and a page's title at the start."""
-    lines = [line if len(line) <= 500 else line[:500] + " [...]" for line in text.splitlines()]
+    # Half an address wouldn't look like one anymore, so they're hidden before the cut
+    lines = [line if len(line) <= 500 else line[:500] + " [...]" for line in scrub(text).splitlines()]
     if len(lines) > first + last:
         lines[first:-last] = [f"[{len(lines) - first - last} lines left out here. They're in log.txt]"]
     return "\n".join(lines)

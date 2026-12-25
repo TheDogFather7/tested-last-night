@@ -126,7 +126,7 @@ def scrub(text):
 
 def harmless(text):
     """Stop GitHub from reading test output as one of its own commands."""
-    text = re.sub(r"^(?=\s*::)", "| ", text, flags=re.M)
+    text = re.sub(r"(^|\r)(?=\s*::)", r"\1| ", text, flags=re.M)
     return text.replace("##[", "## [")
 
 
@@ -326,9 +326,14 @@ class Machine:
         return [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
 
     def service_log(self, name):
-        """What the server's own log says about a service, from the last time it was told to start or reload."""
+        """What the server's own log says about a service, from the last start or reload that failed."""
         log = self.run(f"sudo journalctl -b -u {shlex.quote(name)} -n 50 --no-pager -o cat").stdout.strip()
-        return log[max(log.rfind(f"\n{doing} {name}") for doing in ("Starting", "Reloading")) + 1:]
+        # systemd may already be starting it again, so the last start isn't always the one that failed
+        failures = (f"{name}: Failed with result", f"Failed to start {name}", f"Reload failed for {name}")
+        failed = max(log.rfind(said) for said in failures)
+        if failed == -1:
+            return log
+        return log[max(log.rfind(f"\n{doing} {name}", 0, failed) for doing in ("Starting", "Reloading")) + 1:]
 
     def hold_updates(self, timeout=600):
         """Keep the system from looking for updates by itself during a guide.
