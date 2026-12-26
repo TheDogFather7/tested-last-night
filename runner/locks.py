@@ -498,8 +498,13 @@ class Greeter:
             def log_message(self, *_):
                 pass
 
-        self.web = http.server.ThreadingHTTPServer((address, 0), Handler)
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+
+        class Server(http.server.ThreadingHTTPServer):
+            address_family = family
+
+        self.web = Server((address, 0), Handler)
+        self.udp = socket.socket(family, socket.SOCK_DGRAM)
         self.udp.bind((address, 0))
         self.ports = self.web.server_address[1], self.udp.getsockname()[1]
 
@@ -537,35 +542,38 @@ def here(code, *args):
     return subprocess.run([sys.executable, "-c", code, *args], capture_output=True, text=True, timeout=120, check=True).stdout
 
 
+def reach(machine, tries):
+    """Try some addresses, from the test machine or, without one, from GitHub's machine."""
+    said = inside(machine, REACH, json.dumps(tries), timeout=300) if machine else here(REACH, json.dumps(tries))
+    return [json.loads(line) for line in said.splitlines()]
+
+
 def check_reach(locks, machine):
-    """What the test machine can reach on GitHub's side. QEMU calls GitHub's machine 10.0.2.2."""
+    """What the test machine can reach on GitHub's side. QEMU has two addresses that stand for GitHub's machine."""
     own = own_address()
-    with Greeter("127.0.0.1") as local, Greeter(own) as private:
-        tries = [
-            ("tcp", "10.0.2.2", local.ports[0], GET), ("udp", "10.0.2.2", local.ports[1], "from inside"),
-            ("tcp", own, private.ports[0], GET), ("udp", own, private.ports[1], "from inside"),
-        ]
-        ours = [("127.0.0.1" if host == "10.0.2.2" else host, port, kind) for kind, host, port, _ in tries]
-        came = [json.loads(line) for line in here(REACH, json.dumps([(kind, host, port, "from here" if kind == "udp" else GET) for host, port, kind in ours])).splitlines()]
-        locks.check(
-            local.word in came[0] and private.word in came[2] and "from here" in local.heard and "from here" in private.heard,
-            "GitHub's machine can reach its own test programs",
-        )
-        came = [json.loads(line) for line in inside(machine, REACH, json.dumps(tries)).splitlines()]
-        time.sleep(1)  # Give anything sent over UDP time to arrive
-        locks.check(came[0].startswith("no: "), "The test machine can't reach a program that only GitHub's machine can use", "It got through")
-        locks.check(came[2].startswith("no: "), "It can't reach one on GitHub's private network either", "It got through")
-        locks.check("from inside" not in local.heard + private.heard, "It can't send them anything over UDP", "It arrived")
+    has_v6 = "for _ in $(seq 20); do grep -q '^fec0' /proc/net/if_inet6 && exit 0; sleep 1; done; exit 1"
+    locks.check(machine.run(has_v6, timeout=40).returncode == 0, "The test machine has IPv6, so that gets tried too")
+    with Greeter("127.0.0.1") as local, Greeter("::1") as local6, Greeter(own) as private:
+        for greeter, address, claim in (
+            (local, "10.0.2.2", "It can't reach a program that only GitHub's machine can use"),
+            (local6, "fec0::2", "It can't reach one over IPv6 either"),
+            (private, own, "It can't reach one on GitHub's private network"),
+        ):
+            web, udp = greeter.ports
+            came = reach(None, [("tcp", greeter.address, web, GET), ("udp", greeter.address, udp, "from here")])
+            tried = reach(machine, [("tcp", address, web, GET), ("udp", address, udp, "from inside")])
+            time.sleep(1)  # Give anything sent over UDP time to arrive
+            locks.check(greeter.word in came[0] and "from here" in greeter.heard, "GitHub's machine reaches its own test program")
+            through = [kind for kind, open_ in (("TCP", not tried[0].startswith("no: ")), ("UDP", "from inside" in greeter.heard)) if open_]
+            locks.check(not through, claim, f"It got through over {' and '.join(through)}")
 
     ports = listening()
-    came = [json.loads(line) for line in inside(machine, REACH, json.dumps([("tcp", "10.0.2.2", port, GET) for port in ports]), timeout=300).splitlines()]
-    got = [str(port) for port, answer in zip(ports, came, strict=True) if not answer.startswith("no: ")]
-    locks.check(not got, f"It can't reach any of the {len(ports)} other ports in use on GitHub's machine", "It reached " + ", ".join(got))
+    tries = [("tcp", address, port, GET) for port in ports for address in ("10.0.2.2", "fec0::2")]
+    got = sorted({port for (_, _, port, _), answer in zip(tries, reach(machine, tries), strict=True) if not answer.startswith("no: ")})
+    locks.check(not got, f"It can't reach any of the {len(ports)} other ports in use on GitHub's machine", f"It reached {got}")
 
-    tries = json.dumps([("tcp", address, port, GET) for _, address, port in INFORMATION])
-    outside = [json.loads(line) for line in here(REACH, tries).splitlines()]
-    came = [json.loads(line) for line in inside(machine, REACH, tries).splitlines()]
-    for (name, _, _), theirs, answer in zip(INFORMATION, outside, came, strict=True):
+    tries = [("tcp", address, port, GET) for _, address, port in INFORMATION]
+    for (name, _, _), theirs, answer in zip(INFORMATION, reach(None, tries), reach(machine, tries), strict=True):
         note = "doesn't answer" if theirs.startswith("no: ") else "answers"
         locks.check(answer.startswith("no: "), f"It can't reach {name}, which {note} on GitHub's machine", "It got through")
 

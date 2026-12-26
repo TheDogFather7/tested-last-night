@@ -157,7 +157,12 @@ class JudgeTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
-    """These use a small web server on this computer."""
+    """These use a small web server on this computer, so they do without the fence."""
+
+    def setUp(self):
+        unfenced = mock.patch.object(network, "FENCED", [sys.executable])
+        unfenced.start()
+        self.addCleanup(unfenced.stop)
 
     def test_what_a_probe_says(self):
         class Page(BaseHTTPRequestHandler):

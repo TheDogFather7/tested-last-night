@@ -20,11 +20,10 @@ import ipaddress
 import re
 import shlex
 import subprocess
-import sys
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from machine import ADDRESS, scrub
+from machine import ADDRESS, GUARD, scrub
 
 # Answers that mean the server won't help right now. Caddy's download server gave 402 when its quota
 # ran out in October 2026, and 403 to addresses it had blocked for heavy use. GitHub's machines share theirs
@@ -183,9 +182,19 @@ def reading(said):
     return NO_NAME if said.startswith("no such name") else DOWN
 
 
+FENCED = ["sudo", "-n", "-u", GUARD, "--", "python3"]
+
+
 def from_here(url):
+    """Try an address from GitHub's machine.
+
+    The address can come from something a test machine printed. So this runs as QEMU's user, and
+    the fence keeps it on the internet, even if a name or a redirect points somewhere closer.
+    """
     try:
-        done = subprocess.run([sys.executable, "-c", PROBE, url], capture_output=True, text=True, timeout=60)
+        done = subprocess.run(
+            [*FENCED, "-I", "-c", PROBE, url], capture_output=True, text=True, timeout=60,
+        )
     except subprocess.TimeoutExpired:
         return DOWN
     return reading(done.stdout.strip())
