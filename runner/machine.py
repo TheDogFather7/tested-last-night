@@ -3,6 +3,8 @@
 Each one is a QEMU virtual machine started from an official cloud image. The
 image is only ever read. Everything the machine writes goes to a throwaway disk
 in a folder of its own, so deleting that folder gets back to blank.
+
+A test machine can reach the internet and nothing closer. See "The fence" below.
 """
 
 import hashlib
@@ -68,6 +70,7 @@ def fetch_image(system, folder, timeout=600):
     spec = SYSTEMS[system]
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o711)  # QEMU runs as another user, and has to get to the image
     path = folder / spec["image"]
     try:
         with urllib.request.urlopen(spec["folder"] + spec["sums"], timeout=60) as r:
@@ -154,6 +157,57 @@ def free_ports(count):
             s.close()
 
 
+# --- The fence --------------------------------------------------------------
+
+# QEMU makes a test machine's connections itself, on the computer it runs on. So a test machine
+# could reach every program on that computer, its private network, and the cloud's information
+# service. That's why QEMU runs as a user of its own, and the firewall stops that user.
+GUARD = "test-machine"
+CHAIN = "TEST-MACHINE"
+OFF_LIMITS = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.168.0.0/16", "224.0.0.0/3",
+    "168.63.129.16/32",  # Azure's own service for its machines. The address looks public, but it isn't
+]
+
+
+def fence_rules(resolv_conf):
+    """What the firewall does with a connection QEMU makes. The first rule that fits decides.
+
+    Anything that gets past them all is on the internet.
+    """
+    rules = ["-m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT"]  # Answers to us, when we log in
+    for server in re.findall(r"^\s*nameserver\s+(\d+(?:\.\d+){3})\s*$", resolv_conf, re.M):
+        # QEMU passes on questions about names to this computer's own name server
+        rules += [f"-d {server}/32 -p {kind} --dport 53 -j ACCEPT" for kind in ("udp", "tcp")]
+    rules.append("-o lo -j REJECT")  # This computer, whichever of its addresses is used
+    return [rule.split() for rule in rules + [f"-d {net} -j REJECT" for net in OFF_LIMITS]]
+
+
+def put_up_fence():
+    """Make sure QEMU's user exists and can only reach the internet. Raises MachineError if that can't be done."""
+    def succeeds(*command):
+        try:
+            return subprocess.run(command, capture_output=True, timeout=60).returncode == 0
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise MachineError(f"{command[0]} failed: {e}") from e
+
+    root = ("sudo", "-n")
+    if not succeeds("id", "-u", GUARD):
+        quiet(*root, "useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin", GUARD)
+    # The last thing added is the link from OUTPUT, so if that's there, everything is
+    link = ("OUTPUT", "-m", "owner", "--uid-owner", GUARD, "-j")
+    if not succeeds(*root, "iptables", "-w", "-C", *link, CHAIN):
+        succeeds(*root, "iptables", "-w", "-N", CHAIN)
+        quiet(*root, "iptables", "-w", "-F", CHAIN)
+        for rule in fence_rules(Path("/etc/resolv.conf").read_text()):
+            quiet(*root, "iptables", "-w", "-A", CHAIN, *rule)
+        quiet(*root, "iptables", "-w", "-I", *link, CHAIN)
+    # GitHub's machines have no IPv6 to the internet, so it could only lead somewhere closer
+    if not succeeds(*root, "ip6tables", "-w", "-C", *link, "REJECT"):
+        quiet(*root, "ip6tables", "-w", "-I", *link, "REJECT")
+
+
 def user_data(login_key, host_key, host_key_public):
     """The cloud-init file: one user with a throwaway key, and a known host key."""
     private = "\n".join("    " + line for line in host_key.strip().splitlines())
@@ -203,8 +257,10 @@ class Machine:
     def start(self):
         if not os.access("/dev/kvm", os.R_OK | os.W_OK):
             raise MachineError("hardware virtualization isn't available here")
+        put_up_fence()
         self.folder = Path(tempfile.mkdtemp(prefix="blank-machine-"))
         f = self.folder
+        f.chmod(0o711)  # QEMU's user can open the files made for it below. The login key stays closed to it
         quiet("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "throwaway", "-f", str(f / "login"))
         quiet("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "throwaway", "-f", str(f / "host"))
         (f / "user-data").write_text(
@@ -220,6 +276,9 @@ class Machine:
             "qemu-img", "create", "-q", "-f", "qcow2",
             "-b", str(self.image), "-F", "qcow2", str(f / OVERLAY), self.disk,
         )
+        (f / "console.log").touch()
+        for name in (OVERLAY, "console.log"):
+            (f / name).chmod(0o666)
         self.outside = dict(zip(self.ports, free_ports(len(self.ports))))
         self.port = self.outside[22]
         forwards = "".join(f",hostfwd=tcp:127.0.0.1:{here}-:{there}" for there, here in self.outside.items())
@@ -228,7 +287,7 @@ class Machine:
         with open(f / "qemu.log", "wb") as log:
             self.process = subprocess.Popen(
                 [
-                    "qemu-system-x86_64",
+                    "sudo", "-n", "-u", GUARD, "--", "qemu-system-x86_64",
                     "-machine", "q35,accel=kvm",
                     "-cpu", "host",
                     "-smp", str(self.cpus),
@@ -379,14 +438,20 @@ class Machine:
         stopped = self.process is None or self.process.poll() is not None
         return stopped and (self.folder is None or not self.folder.exists())
 
+    def signal(self, name):
+        """Send QEMU a signal. It belongs to another user, so only root can."""
+        subprocess.run(
+            ["sudo", "-n", "pkill", f"-{name}", "-u", GUARD, "-f", self.folder.name], capture_output=True, timeout=60,
+        )
+
     def delete(self):
         """Stop the machine and delete everything it wrote. Safe to call twice."""
         if self.process and self.process.poll() is None:
-            self.process.terminate()
+            self.signal("TERM")
             try:
                 self.process.wait(20)
             except subprocess.TimeoutExpired:
-                self.process.kill()
+                self.signal("KILL")
                 self.process.wait(20)
         if self.folder and self.folder.exists():
             shutil.rmtree(self.folder)

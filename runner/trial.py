@@ -1,4 +1,4 @@
-"""Step 2's proof: start a blank machine, log in, restart it and delete it.
+"""The proof that blank machines work: start one, log in, restart it and delete it.
 
     python3 runner/trial.py run debian-13 result.json
     python3 runner/trial.py record result.json success

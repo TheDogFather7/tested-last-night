@@ -1,4 +1,4 @@
-# Step 2's proof that a blank machine can be started on demand.
+# The proof that a blank machine can be started on demand.
 # It only runs when someone starts it by hand.
 name: Blank machines
 

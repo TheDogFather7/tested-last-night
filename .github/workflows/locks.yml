@@ -1,0 +1,63 @@
+# The secrets test. It looks for keys in a job that starts a test machine and in the test
+# machine itself, and tries to change the repo from both. Other workflows can start with it.
+name: Locks
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions: {}
+
+# Naming bash turns on pipefail, so a failure before a pipe still counts
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  locks:
+    name: Locks on ${{ matrix.system }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [debian-13, ubuntu-26.04]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Look for keys in this job, and try to change the repo
+        if: always()
+        env:
+          JOB_TOKEN: ${{ github.token }}
+        run: python3 runner/locks.py job
+
+      - name: Check that the repo's rules are on
+        if: always()
+        env:
+          JOB_TOKEN: ${{ github.token }}
+        run: python3 runner/locks.py rules
+
+      - name: Allow hardware virtualization
+        if: always()
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+
+      - name: Install QEMU
+        if: always()
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+
+      - name: Try the same from inside a test machine
+        if: always()
+        timeout-minutes: 20
+        env:
+          SYSTEM: ${{ matrix.system }}
+        run: python3 runner/locks.py machine "$SYSTEM"
