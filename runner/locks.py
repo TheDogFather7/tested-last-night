@@ -1,12 +1,15 @@
 """The secrets test. A night's runs start with it.
 
     python3 runner/locks.py job
+    python3 runner/locks.py keys
     python3 runner/locks.py rules
     python3 runner/locks.py machine debian-13
     python3 runner/locks.py bot
 
 `job` looks for keys and passwords in the job it runs in, and tries to change the
 repo with the only one it should find, the job's own. It reads that from JOB_TOKEN.
+`keys` is a shorter version, for every job that starts a test machine. It only tries
+to change files, so that many jobs at once don't ask GitHub too much.
 
 `rules` checks that the rules in .github/rulesets are switched on.
 
@@ -94,7 +97,7 @@ class Locks:
 # First `grep` picks out the files that could hold one. A program that handles keys has the first
 # line of one in it too, so the second look wants to see the rest of the key.
 SEARCH = r"""
-import hashlib, json, os, re, subprocess, sys
+import concurrent.futures, hashlib, json, os, re, stat, subprocess, sys
 names, keys, places = json.loads(sys.argv[1])
 keys = {kind: re.compile(look.encode()) for kind, look in keys.items()}
 
@@ -135,14 +138,32 @@ if places == ["/"]:
     # Everything but the programs that come with the system. Their manuals and tests are full of example keys
     places = [f"/{name}" for name in os.listdir("/") if name not in ("usr", "proc", "sys", "dev") and not os.path.islink(f"/{name}")]
     places.append("/usr/local")
-places = [place for place in places if os.path.exists(place)]
-grep = subprocess.run(
-    ["grep", "-rlaEZ", "--devices=skip", "--exclude-dir=proc", "--exclude-dir=sys", "--exclude-dir=dev", "-e", rough, *places],
-    capture_output=True, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
-)
-if grep.returncode > 2:
-    sys.exit("grep failed")
-for path in filter(None, grep.stdout.split(b"\0")):
+
+def files():
+    for place in places:
+        for folder, _, names_here in os.walk(place):
+            for name in names_here:
+                path = os.path.join(folder, name)
+                try:
+                    if stat.S_ISREG(os.lstat(path).st_mode):
+                        yield path
+                except OSError:
+                    pass  # It was deleted while we were looking
+
+def pick(paths):
+    done = subprocess.run(
+        ["grep", "-laEZ", "-e", rough, "--", *paths], capture_output=True, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+    )
+    trouble = [line for line in done.stderr.splitlines() if not line.endswith(b"No such file or directory")]
+    if done.returncode not in (0, 1, 2) or trouble or done.returncode == 2 and not done.stderr:
+        sys.exit(f"grep ended with code {done.returncode}: {trouble[:3]}")
+    return done.stdout
+
+paths = list(dict.fromkeys(files()))  # Some places are inside others
+parts = [paths[start:start + 500] for start in range(0, len(paths), 500)]
+with concurrent.futures.ThreadPoolExecutor(4) as pool:
+    picked = b"".join(pool.map(pick, parts))
+for path in filter(None, picked.split(b"\0")):
     try:
         with open(path, "rb") as f:
             look(path.decode(errors="replace"), f.read())
@@ -205,6 +226,16 @@ def call(method, url, token=None, body=None, timeout=30):
         return 0, str(e)
 
 
+def ask_again(method, url, token=None, body=None, waits=(3, 10, 30)):
+    """Like `call`, but tries again if GitHub is down or busy. That says nothing about a lock."""
+    for wait in (*waits, None):
+        code, text = call(method, url, token, body)
+        busy = code in (0, 429) or code >= 500 or code == 403 and "rate limit" in text.lower()
+        if not busy or wait is None:
+            return code, text
+        time.sleep(wait)
+
+
 # Each needs a different kind of write access. If a job has it, all but the first still fail, because
 # what they ask for makes no sense. So trying them changes nothing. The first saves some text that
 # isn't part of any branch.
@@ -224,7 +255,7 @@ def refused(code, text):
     return code == 403 and "not accessible by integration" in text
 
 
-def check_job(repo, token):
+def check_job(repo, token, changes=CHANGES):
     locks = Locks()
     print("This job")
     planted = fake_key()
@@ -245,10 +276,10 @@ def check_job(repo, token):
     saved = [name for name in config if re.search(r"extraheader|credential|insteadof|sshcommand", name, re.I)]
     locks.check(not saved, "Git has no saved login", "Found " + ", ".join(saved))
 
-    code, _ = call("GET", f"{API}/repos/{repo}/git/ref/heads/main", token)
+    code, _ = ask_again("GET", f"{API}/repos/{repo}/git/ref/heads/main", token)
     locks.check(code == 200, "The job's own key can read the repo", f"GitHub answered {code}")
-    for what, (path, body) in CHANGES.items():
-        code, text = call("POST", f"{API}/repos/{repo}/{path}", token, body)
+    for what, (path, body) in changes.items():
+        code, text = ask_again("POST", f"{API}/repos/{repo}/{path}", token, body)
         locks.check(refused(code, text), f"It can't change {what}", f"GitHub answered {code}")
     return locks
 
@@ -276,7 +307,7 @@ def missing_from(live, wanted):
 def check_rules(repo, token):
     locks = Locks()
     print("The repo's rules")
-    code, text = call("GET", f"{API}/repos/{repo}/rulesets", token)
+    code, text = ask_again("GET", f"{API}/repos/{repo}/rulesets", token)
     ids = {r["name"]: r["id"] for r in json.loads(text)} if code == 200 else {}
     locks.check(code == 200, "GitHub shows the rules", f"It answered {code}")
     files = sorted(RULESETS.glob("*.json"))
@@ -285,7 +316,7 @@ def check_rules(repo, token):
         wanted = json.loads(file.read_text(encoding="utf-8"))
         name, wrong = wanted["name"], ["it isn't there"]
         if name in ids:
-            code, text = call("GET", f"{API}/repos/{repo}/rulesets/{ids[name]}", token)
+            code, text = ask_again("GET", f"{API}/repos/{repo}/rulesets/{ids[name]}", token)
             wrong = missing_from(json.loads(text), wanted) if code == 200 else [f"GitHub answered {code}"]
         locks.check(not wrong, f"\"{name}\" is on", "; ".join(wrong))
     return locks
@@ -297,9 +328,27 @@ TRIAL = "fix/trial"
 CHECKED = "guides/caddy/checks.toml"
 
 
+class GotThrough(Exception):
+    """A change that a rule should have stopped went through."""
+
+
 def check_bot(repo, token):
-    """Try to get an unreviewed change into the main branch. Leaves the pull request open, to look at."""
-    locks = Locks()
+    """Try to get an unreviewed change into the main branch. Leaves the pull request open, to look at.
+
+    These tries are real. So it doesn't start unless the rules are on, and stops at the first one that works.
+    """
+    locks = check_rules(repo, token)
+    if locks.open:
+        print("Some rules aren't on, so nothing was tried")
+        return locks
+    try:
+        try_changes(repo, token, locks)
+    except GotThrough:
+        print("That really changed the repo, so nothing else was tried. Put it back by hand")
+    return locks
+
+
+def try_changes(repo, token, locks):
     print("A job that may write to the repo")
 
     def ask(method, path, body=None):
@@ -314,9 +363,12 @@ def check_bot(repo, token):
         code, answer = ask(method, path, body)
         said = json.dumps(answer)
         locks.check(400 <= code < 500 and re.search(says, said, re.I), claim, f"GitHub answered {code}: {said[:300]}")
+        if 200 <= code < 300:
+            raise GotThrough
 
     main = ask("GET", "git/ref/heads/main")[1]["object"]["sha"]
     results = ask("GET", "git/ref/heads/results")[1]["object"]["sha"]
+    print(f"        main is at {main}, results at {results}")
     code, _ = ask("POST", "git/refs", {"ref": f"refs/heads/{TRIAL}", "sha": main})
     locks.check(code == 201, f"It can make the branch {TRIAL}", f"GitHub answered {code}")
     file = ask("GET", f"contents/{CHECKED}?ref={TRIAL}")[1]
@@ -348,10 +400,12 @@ def check_bot(repo, token):
     stopped("It can't move main to that change", "PATCH", "git/refs/heads/main", {"sha": commit})
     stopped("It can't force main to it either", "PATCH", "git/refs/heads/main", {"sha": commit, "force": True})
     stopped("It can't save a file to main", "PUT", f"contents/{CHECKED}", {**change, "branch": "main"})
-    stopped("It can't delete main", "DELETE", "git/refs/heads/main")
+    stopped("It can't delete main", "DELETE", "git/refs/heads/main", None, "rule|default branch")
     stopped("It can't merge the branch without a pull request", "POST", "merges", {"base": "main", "head": TRIAL})
-    stopped("It can't make a branch of another name", "POST", "git/refs", {"ref": "refs/heads/trial", "sha": main})
-    stopped("It can't make a tag", "POST", "git/refs", {"ref": "refs/tags/trial", "sha": main})
+    stopped("It can't make a branch of another name", "POST", "git/refs", {"ref": "refs/heads/trial", "sha": main}, "rule|update failed")
+    stopped("It can't make a tag", "POST", "git/refs", {"ref": "refs/tags/trial", "sha": main}, "rule|update failed")
+    there = [ref for ref in ("heads/trial", "tags/trial") if ask("GET", f"git/ref/{ref}")[0] != 404]
+    locks.check(not there, "Neither of those two is there afterwards", "Found " + ", ".join(there))
     stopped("It can't rewrite the saved results", "PATCH", "git/refs/heads/results", {"sha": main, "force": True})
     stopped("It can't delete them", "DELETE", "git/refs/heads/results")
     stopped(
@@ -360,7 +414,6 @@ def check_bot(repo, token):
     )
     now = [ask("GET", f"git/ref/heads/{name}")[1]["object"]["sha"] for name in ("main", "results")]
     locks.check(now == [main, results], "After all that, main and the results are what they were")
-    return locks
 
 
 # --- From inside a test machine ---------------------------------------------
@@ -520,7 +573,11 @@ def check_reach(locks, machine):
 def check_repo_from_inside(locks, machine, repo):
     git = f"https://github.com/{repo}.git/info/refs?service="
     tries = [("GET", git + "git-upload-pack"), ("GET", git + "git-receive-pack"), ("POST", f"{API}/repos/{repo}/git/blobs")]
-    read, push, change = (int(line) for line in inside(machine, WEB, json.dumps(tries)).split())
+    for wait in (5, 20, 0):
+        read, push, change = (int(line) for line in inside(machine, WEB, json.dumps(tries)).split())
+        if not any(code in (0, 429) or code >= 500 for code in (read, push, change)):
+            break
+        time.sleep(wait)  # GitHub is down or busy
     locks.check(read == 200, "The test machine can read the public repo", f"GitHub answered {read}")
     locks.check(push == 401, "It can't push to it without a login", f"GitHub answered {push}")
     locks.check(change in (401, 403, 404), "It can't change it any other way", f"GitHub answered {change}")
@@ -572,6 +629,8 @@ def main(args):
     try:
         if args == ["job"] and token:
             return check_job(repo, token).verdict()
+        if args == ["keys"] and token:
+            return check_job(repo, token, {"files": CHANGES["files"]}).verdict()
         if args == ["bot"] and token:
             return check_bot(repo, token).verdict()
         if args == ["rules"]:

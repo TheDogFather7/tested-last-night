@@ -31,6 +31,12 @@ def permissions(job):
     return dict(re.findall(r"(?m)^      ([\w-]+): (\w+)[ ]*$", found[1])) if found else None
 
 
+def scripts(text):
+    """The script of every step. A list of runs that happens to be called `run` isn't one."""
+    found = re.findall(r"(?m)^( +)(?:- )?run: (.*(?:\n(?:\1 +.*|[ ]*(?=\n)))*)", text)
+    return [script for _, script in found if not script.startswith("${{ fromJSON(")]
+
+
 class Tests(unittest.TestCase):
     def setUp(self):
         self.files = {file.name: without_comments(file.read_text(encoding="utf-8")) for file in FILES}
@@ -57,8 +63,8 @@ class Tests(unittest.TestCase):
                     started += 1
                     self.assertEqual(permissions(lines), {"contents": "read"}, f"{name}, {job}")
                     self.assertNotRegex(lines, r"(?m)^    environment:", f"{name}, {job}")
-                    looks = lines.find("runner/locks.py job")
-                    self.assertTrue(0 < looks < lines.index("Install QEMU"), f"{name}, {job}: it has to look for keys first")
+                    looks = re.search(r"runner/locks\.py (job|keys)", lines)
+                    self.assertTrue(looks and looks.start() < lines.index("Install QEMU"), f"{name}, {job}: it has to look for keys first")
         self.assertGreaterEqual(started, 3)
 
     def test_no_workflow_uses_a_secret(self):
@@ -78,9 +84,10 @@ class Tests(unittest.TestCase):
 
     def test_input_never_becomes_part_of_a_script(self):
         for name, text in self.files.items():
-            for script in re.findall(r"(?m)^( +)(?:- )?run: (.*(?:\n\1 +.*)*)", text):
-                if not script[1].startswith("${{ fromJSON("):  # A list of runs that happens to be called `run`
-                    self.assertNotIn("${{", script[1], name)
+            for script in scripts(text):
+                self.assertNotIn("${{", script, name)
+        blank = "      - name: a\n        run: |\n          one\n\n          two ${{ inputs.x }}\n      - name: b\n"
+        self.assertIn("${{", scripts(blank)[0])
 
     def test_the_owner_reviews_every_file(self):
         lines = [line for line in (GITHUB / "CODEOWNERS").read_text().splitlines() if line and not line.startswith("#")]

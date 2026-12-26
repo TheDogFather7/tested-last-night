@@ -48,10 +48,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Look for keys in this job, and try to change the repo
+      - name: Look for keys in this job
         env:
           JOB_TOKEN: ${{ github.token }}
-        run: python3 runner/locks.py job
+        run: python3 runner/locks.py keys
 
       - name: Allow hardware virtualization
         run: |
