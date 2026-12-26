@@ -449,11 +449,11 @@ for method, url in json.loads(sys.argv[1]):
         data = b"{}" if method == "POST" else None
         request = urllib.request.Request(url, data, {"User-Agent": "tested-last-night"}, method=method)
         with urllib.request.urlopen(request, timeout=30) as answer:
-            print(answer.status)
+            print(json.dumps([answer.status, ""]))
     except urllib.error.HTTPError as e:
-        print(e.code)
-    except OSError:
-        print(0)
+        print(json.dumps([e.code, ""]))
+    except OSError as e:
+        print(json.dumps([0, f"nobody, {getattr(e, 'reason', e)!r}"]))
 """
 
 INFORMATION = [  # Where clouds tell a machine about itself, sometimes with keys
@@ -582,13 +582,16 @@ def check_repo_from_inside(locks, machine, repo):
     git = f"https://github.com/{repo}.git/info/refs?service="
     tries = [("GET", git + "git-upload-pack"), ("GET", git + "git-receive-pack"), ("POST", f"{API}/repos/{repo}/git/blobs")]
     for wait in (5, 20, 0):
-        read, push, change = (int(line) for line in inside(machine, WEB, json.dumps(tries)).split())
-        if not any(code in (0, 429) or code >= 500 for code in (read, push, change)):
+        read, push, change = (json.loads(line) for line in inside(machine, WEB, json.dumps(tries)).splitlines())
+        if not any(code in (0, 429) or code >= 500 for code, _ in (read, push, change)):
             break
         time.sleep(wait)  # GitHub is down or busy
-    locks.check(read == 200, "The test machine can read the public repo", f"GitHub answered {read}")
-    locks.check(push == 401, "It can't push to it without a login", f"GitHub answered {push}")
-    locks.check(change in (401, 403, 404), "It can't change it any other way", f"GitHub answered {change}")
+    for (code, why), right, claim in (
+        (read, (200,), "The test machine can read the public repo"),
+        (push, (401,), "It can't push to it without a login"),
+        (change, (401, 403, 404), "It can't change it any other way"),
+    ):
+        locks.check(code in right, claim, f"The answer was {code}{why and ': ' + why}")
 
 
 def check_keys_inside(locks, machine):
