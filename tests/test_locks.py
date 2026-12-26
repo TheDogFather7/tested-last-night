@@ -59,7 +59,7 @@ class Search(unittest.TestCase):
 
     def test_a_github_key_with_a_signed_token_inside_is_one_key(self):
         signed = "eyJ" + "a" * 20 + ".eyJ" + "b" * 20 + ".c"
-        finds = self.search({"a": "ghs" + "_" + "1" * 20 + signed, "b": signed})
+        finds = self.search({"a": "ghs" + "_1234567_" + signed, "b": signed})
         found = sorted((Path(where).name, kind) for where, kind, _ in finds if where.startswith("/"))
         self.assertEqual(found, [("a", "a GitHub key"), ("b", "a signed token")])
 

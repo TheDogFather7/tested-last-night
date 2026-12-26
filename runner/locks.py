@@ -54,7 +54,7 @@ NAMES = r"(?!CREDENTIALS_DIRECTORY$).*(?:TOKEN|SECRET|PASSW|CREDENTIAL|API_?KEY|
 
 # What keys look like, whatever they're called
 KEYS = {
-    "a GitHub key": r"gh[opsur]_[A-Za-z0-9]{16}|github_pat_[A-Za-z0-9]{16}",
+    "a GitHub key": r"gh[opsur]_[A-Za-z0-9_]{16}|github_pat_[A-Za-z0-9_]{16}",
     "a Claude key": r"sk-ant-[A-Za-z0-9]{3}",
     "an AWS key": r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])",
     "a signed token": r"eyJ[A-Za-z0-9_-]{16,}\.eyJ[A-Za-z0-9_-]{16,}\.",
@@ -130,7 +130,7 @@ for process in filter(str.isdigit, os.listdir("/proc")):
             tell(where, "a variable with a telling name", value)
         look(where, value)
 
-rough = r"gh[opsur]_[A-Za-z0-9]{16}|github_pat_|sk-ant-|(AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{16,}\.eyJ|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+rough = r"gh[opsur]_[A-Za-z0-9_]{16}|github_pat_|sk-ant-|(AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{16,}\.eyJ|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 if places == ["/"]:
     # Everything but the programs that come with the system. Their manuals and tests are full of example keys
     places = [f"/{name}" for name in os.listdir("/") if name not in ("usr", "proc", "sys", "dev") and not os.path.islink(f"/{name}")]
@@ -235,6 +235,9 @@ def check_job(repo, token):
             ["sudo", "-n", "env", f"PLANTED={planted}", *search_command(places)], capture_output=True, text=True, timeout=600,
         )
     finds = read_finds(done.stdout)
+    # The planted one is made up, so make sure that a real one is recognized as well
+    own = any(kind == "a GitHub key" and print_ == fingerprint(token) for _, kind, print_ in finds)
+    locks.check(own, "The search recognizes the job's own GitHub key")
     spots = {"planted.txt": fingerprint(planted), "the variable PLANTED": fingerprint(planted)}
     check_finds(locks, finds, spots, {fingerprint(token)}, "this job, apart from its own GitHub key and those of GitHub's machine", GITHUBS_OWN)
 
