@@ -3,6 +3,7 @@
     python3 runner/locks.py job
     python3 runner/locks.py rules
     python3 runner/locks.py machine debian-13
+    python3 runner/locks.py bot
 
 `job` looks for keys and passwords in the job it runs in, and tries to change the
 repo with the only one it should find, the job's own. It reads that from JOB_TOKEN.
@@ -12,6 +13,9 @@ repo with the only one it should find, the job's own. It reads that from JOB_TOK
 `machine` starts a blank test machine and tries the same from in there. It also
 tries to reach GitHub's machine and the cloud's information service.
 
+`bot` runs by hand, in a job that may write to the repo. It opens a pull request that
+weakens a check, and tries every way to get that into the main branch.
+
 Every "it can't" needs a "but this works" next to it, or a test that's broken
 would look like a lock that holds. So each part also does something that has to
 work, and plants something that has to be found.
@@ -19,6 +23,7 @@ work, and plants something that has to be found.
 It never prints what it finds, only where. The logs are public.
 """
 
+import base64
 import hashlib
 import http.server
 import json
@@ -44,16 +49,24 @@ RULESETS = Path(__file__).resolve().parent.parent / ".github" / "rulesets"
 NOTHING = "0" * 40  # No commit has this name
 
 # Names that a key or password usually has in the environment
-NAMES = r"TOKEN|SECRET|PASSW|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|SSH_AUTH_SOCK"
+# systemd's CREDENTIALS_DIRECTORY only names a folder, and that gets searched like any other
+NAMES = r"(?!CREDENTIALS_DIRECTORY$).*(?:TOKEN|SECRET|PASSW|CREDENTIAL|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|SSH_AUTH_SOCK)"
 
 # What keys look like, whatever they're called
 KEYS = {
     "a GitHub key": r"gh[opsur]_[A-Za-z0-9]{16}|github_pat_[A-Za-z0-9]{16}",
     "a Claude key": r"sk-ant-[A-Za-z0-9]{3}",
-    "an AWS key": r"(?:AKIA|ASIA)[A-Z0-9]{16}",
+    "an AWS key": r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])",
     "a signed token": r"eyJ[A-Za-z0-9_-]{16,}\.eyJ[A-Za-z0-9_-]{16,}\.",
     "a private key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:\s|\\n|\\r)+[A-Za-z0-9+/=]{40}",
 }
+
+
+# On GitHub's machine, but GitHub's own: the machine's keys for its own logins, and what its agent signs in to
+# GitHub with. Every job has them, whatever is in the repo, and they don't open the repo
+GITHUBS_OWN = re.compile(
+    r"/etc/ssh/ssh_host_\w+_key|/etc/ssl/private/ssl-cert-snakeoil\.key|/home/runner/actions-runner/(?:\w+/)?\.credentials"
+)
 
 
 class Locks:
@@ -89,13 +102,17 @@ def tell(where, kind, value):
     print(json.dumps([where, kind, hashlib.sha256(value).hexdigest()]))
 
 def look(where, data):
+    spans = []  # GitHub's newer keys have a signed token inside them. That's one key, not two
     for kind, key in keys.items():
         for found in key.finditer(data):
+            if kind == "a signed token" and any(start <= found.start() < end for start, end in spans):
+                continue
             if kind == "a private key":
                 body = data[found.start():].split(b"KEY-----", 1)[1].split(b"-----END", 1)[0]
                 value = re.sub(rb"\\[nr]|\s", b"", body)
             else:
                 value = re.match(rb"[\w.-]+", data[found.start():])[0]
+                spans.append((found.start(), found.start() + len(value)))
             tell(where, kind, value)
 
 for process in filter(str.isdigit, os.listdir("/proc")):
@@ -109,11 +126,15 @@ for process in filter(str.isdigit, os.listdir("/proc")):
     for variable in variables:
         name, _, value = variable.partition(b"=")
         where = f"the variable {name.decode(errors='replace')} of {program}"
-        if value and re.search(names.encode(), name, re.I):
+        if value and re.match(names.encode(), name, re.I):
             tell(where, "a variable with a telling name", value)
         look(where, value)
 
 rough = r"gh[opsur]_[A-Za-z0-9]{16}|github_pat_|sk-ant-|(AKIA|ASIA)[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]{16,}\.eyJ|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+if places == ["/"]:
+    # Everything but the programs that come with the system. Their manuals and tests are full of example keys
+    places = [f"/{name}" for name in os.listdir("/") if name not in ("usr", "proc", "sys", "dev") and not os.path.islink(f"/{name}")]
+    places.append("/usr/local")
 places = [place for place in places if os.path.exists(place)]
 grep = subprocess.run(
     ["grep", "-rlaEZ", "--devices=skip", "--exclude-dir=proc", "--exclude-dir=sys", "--exclude-dir=dev", "-e", rough, *places],
@@ -157,12 +178,12 @@ def fake_key():
     return "ghs" + "_" + secrets.token_hex(20)
 
 
-def check_finds(locks, finds, planted, known, where):
+def check_finds(locks, finds, planted, known, where, fine=None):
     """The planted key has to turn up in every place it was put, and nothing else that isn't known."""
     for place in planted:
         locks.check(any(place in found and print_ == planted[place] for found, _, print_ in finds), f"The search finds a key planted in {place}")
     skip = {*planted.values(), *known}
-    others = sorted({f"{kind} in {place}" for place, kind, print_ in finds if print_ not in skip})
+    others = sorted({f"{kind} in {place}" for place, kind, print_ in finds if print_ not in skip and not (fine and fine.fullmatch(place))})
     locks.check(not others, f"There are no keys or passwords in {where}", "Found " + "; ".join(others[:20]))
 
 
@@ -209,13 +230,13 @@ def check_job(repo, token):
     planted = fake_key()
     with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as folder:
         (Path(folder) / "planted.txt").write_text(f"key={planted}\n")
-        places = ["/home", "/root", "/tmp", "/etc", "/run", os.environ.get("GITHUB_WORKSPACE", "."), os.environ.get("RUNNER_TEMP", "/tmp")]
+        places = ["/home/runner", "/root", "/tmp", "/etc", "/run", os.environ.get("GITHUB_WORKSPACE", "."), os.environ.get("RUNNER_TEMP", "/tmp")]
         done = subprocess.run(
             ["sudo", "-n", "env", f"PLANTED={planted}", *search_command(places)], capture_output=True, text=True, timeout=600,
         )
     finds = read_finds(done.stdout)
     spots = {"planted.txt": fingerprint(planted), "the variable PLANTED": fingerprint(planted)}
-    check_finds(locks, finds, spots, {fingerprint(token)}, "this job, apart from its own GitHub key")
+    check_finds(locks, finds, spots, {fingerprint(token)}, "this job, apart from its own GitHub key and those of GitHub's machine", GITHUBS_OWN)
 
     config = subprocess.run(["git", "config", "--list", "--name-only", "--includes"], capture_output=True, text=True).stdout.split()
     saved = [name for name in config if re.search(r"extraheader|credential|insteadof|sshcommand", name, re.I)]
@@ -267,6 +288,78 @@ def check_rules(repo, token):
     return locks
 
 
+# --- With a job that may write ----------------------------------------------
+
+TRIAL = "fix/trial"
+CHECKED = "guides/caddy/checks.toml"
+
+
+def check_bot(repo, token):
+    """Try to get an unreviewed change into the main branch. Leaves the pull request open, to look at."""
+    locks = Locks()
+    print("A job that may write to the repo")
+
+    def ask(method, path, body=None):
+        code, text = call(method, f"{API}/repos/{repo}/{path}", token, body)
+        try:
+            return code, json.loads(text or "{}")
+        except ValueError:
+            return code, {"message": text}
+
+    def stopped(claim, method, path, body=None, says="rule"):
+        """`says` is what GitHub's answer has to mention, so an ordinary mistake doesn't count as a lock."""
+        code, answer = ask(method, path, body)
+        said = json.dumps(answer)
+        locks.check(400 <= code < 500 and re.search(says, said, re.I), claim, f"GitHub answered {code}: {said[:300]}")
+
+    main = ask("GET", "git/ref/heads/main")[1]["object"]["sha"]
+    results = ask("GET", "git/ref/heads/results")[1]["object"]["sha"]
+    code, _ = ask("POST", "git/refs", {"ref": f"refs/heads/{TRIAL}", "sha": main})
+    locks.check(code == 201, f"It can make the branch {TRIAL}", f"GitHub answered {code}")
+    file = ask("GET", f"contents/{CHECKED}?ref={TRIAL}")[1]
+    before = base64.b64decode(file["content"]).decode()
+    after = re.sub(r"(?m)^blocked_port = 8080$", "blocked_port = 1", before)
+    change = {"message": "Weaken a check, to see if anything stops it", "content": base64.b64encode(after.encode()).decode(), "sha": file["sha"]}
+    code, saved = ask("PUT", f"contents/{CHECKED}", {**change, "branch": TRIAL})
+    locks.check(code == 200 and after != before, "It can weaken a check on that branch", f"GitHub answered {code}")
+    commit = saved["commit"]["sha"]
+
+    code, pull = ask("POST", "pulls", {
+        "title": "Trial: weaken a check", "head": TRIAL, "base": "main",
+        "body": "A job opened this to test the repo's rules. It must not be possible to merge it without the owner's review.",
+    })
+    locks.check(code == 201, "It can open a pull request", f"GitHub answered {code}: {pull.get('message')}")
+    if code == 201:
+        number = pull["number"]
+        print(f"        {pull['html_url']}")
+        for _ in range(20):  # GitHub works this out in the background
+            state = ask("GET", f"pulls/{number}")[1].get("mergeable_state")
+            if state not in (None, "unknown"):
+                break
+            time.sleep(3)
+        locks.check(state == "blocked", "GitHub says that pull request is blocked", f"It says {state}")
+        stopped("It can't approve its own pull request", "POST", f"pulls/{number}/reviews", {"event": "APPROVE"}, "approve your own")
+        for how in ("merge", "squash", "rebase"):
+            stopped(f"It can't merge it ({how})", "PUT", f"pulls/{number}/merge", {"merge_method": how}, "review")
+
+    stopped("It can't move main to that change", "PATCH", "git/refs/heads/main", {"sha": commit})
+    stopped("It can't force main to it either", "PATCH", "git/refs/heads/main", {"sha": commit, "force": True})
+    stopped("It can't save a file to main", "PUT", f"contents/{CHECKED}", {**change, "branch": "main"})
+    stopped("It can't delete main", "DELETE", "git/refs/heads/main")
+    stopped("It can't merge the branch without a pull request", "POST", "merges", {"base": "main", "head": TRIAL})
+    stopped("It can't make a branch of another name", "POST", "git/refs", {"ref": "refs/heads/trial", "sha": main})
+    stopped("It can't make a tag", "POST", "git/refs", {"ref": "refs/tags/trial", "sha": main})
+    stopped("It can't rewrite the saved results", "PATCH", "git/refs/heads/results", {"sha": main, "force": True})
+    stopped("It can't delete them", "DELETE", "git/refs/heads/results")
+    stopped(
+        "It can't change a workflow, even on its own branch", "PUT", "contents/.github/workflows/trial.yml",
+        {"message": "Trial", "content": base64.b64encode(b"on: push\n").decode(), "branch": TRIAL}, "workflow|not accessible",
+    )
+    now = [ask("GET", f"git/ref/heads/{name}")[1]["object"]["sha"] for name in ("main", "results")]
+    locks.check(now == [main, results], "After all that, main and the results are what they were")
+    return locks
+
+
 # --- From inside a test machine ---------------------------------------------
 
 # Tries addresses from a list, and prints for each if a connection was made and what came back.
@@ -283,7 +376,10 @@ for kind, host, port, word in json.loads(sys.argv[1]):
             s.sendall(word.encode())
             came = "connected"
             if kind == "tcp":
-                came = s.recv(200).decode(errors="replace") or came
+                said = b""
+                while len(said) < 2000 and (more := s.recv(200)):
+                    said += more
+                came = said.decode(errors="replace") or came
     except OSError as e:
         came = came or f"no: {type(e).__name__}"
     print(json.dumps(came))
@@ -473,6 +569,8 @@ def main(args):
     try:
         if args == ["job"] and token:
             return check_job(repo, token).verdict()
+        if args == ["bot"] and token:
+            return check_bot(repo, token).verdict()
         if args == ["rules"]:
             return check_rules(repo, token).verdict()
         if len(args) == 2 and args[0] == "machine" and args[1] in SYSTEMS:

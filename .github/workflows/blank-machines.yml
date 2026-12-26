@@ -44,6 +44,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Look for keys in this job, and try to change the repo
+        env:
+          JOB_TOKEN: ${{ github.token }}
+        run: python3 runner/locks.py job
+
       - name: Allow hardware virtualization
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules

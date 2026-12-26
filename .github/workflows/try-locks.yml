@@ -1,0 +1,30 @@
+# Tries to get a change into the main branch without a review, from a job that may write to the
+# repo. It only runs when someone starts it by hand, and leaves its pull request open to look at.
+# Close that and delete its branch before the next try.
+name: Try the locks
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bot:
+    name: Try to skip the review
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open a pull request that weakens a check, and try to merge it
+        env:
+          JOB_TOKEN: ${{ github.token }}
+        run: python3 runner/locks.py bot

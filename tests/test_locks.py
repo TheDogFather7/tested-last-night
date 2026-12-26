@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "runner"))
 
-from locks import KEYS, Locks, check_finds, fake_key, fingerprint, key_body, missing_from, read_finds, refused, search_command
+from locks import GITHUBS_OWN, KEYS, Locks, check_finds, fake_key, fingerprint, key_body, missing_from, read_finds, refused, search_command
 from machine import MachineError, fence_rules
 
 BODY = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
@@ -57,6 +57,12 @@ class Search(unittest.TestCase):
         self.assertTrue(any("MY_PASSWORD" in where for where, _, _ in finds))
         self.assertFalse(any("EMPTY_TOKEN" in where for where, _, _ in finds))
 
+    def test_a_github_key_with_a_signed_token_inside_is_one_key(self):
+        signed = "eyJ" + "a" * 20 + ".eyJ" + "b" * 20 + ".c"
+        finds = self.search({"a": "ghs" + "_" + "1" * 20 + signed, "b": signed})
+        found = sorted((Path(where).name, kind) for where, kind, _ in finds if where.startswith("/"))
+        self.assertEqual(found, [("a", "a GitHub key"), ("b", "a signed token")])
+
 
 class Verdicts(unittest.TestCase):
     def test_a_search_that_stops_early_is_not_a_clean_one(self):
@@ -76,6 +82,12 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(opened([]), 1)
         self.assertEqual(opened([("/tmp/planted.txt", "a GitHub key", "other")]), 2)
         self.assertEqual(opened([planted, ("/root/x", "a GitHub key", "other")]), 1)
+
+    def test_only_githubs_own_files_are_let_through(self):
+        for path in ("/etc/ssh/ssh_host_rsa_key", "/home/runner/actions-runner/cached/.credentials"):
+            self.assertTrue(GITHUBS_OWN.fullmatch(path))
+        for path in ("/home/runner/.credentials", "/home/runner/work/_temp/x", "/etc/ssh/other_key", "/home/runner/actions-runner/a/b"):
+            self.assertFalse(GITHUBS_OWN.fullmatch(path))
 
     def test_only_a_missing_permission_counts_as_refused(self):
         self.assertTrue(refused(403, '{"message":"Resource not accessible by integration"}'))
